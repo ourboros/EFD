@@ -3,13 +3,14 @@
 #include "efd/types.hpp"
 #include <string>
 #include <chrono>
+#include <functional>
 #include <mutex>
 
 namespace efd {
 
 enum class StudyStatus : uint8_t {
-    ActiveMonitoring = 0,   // Day 1 ~ 13: 正常監控採樣
-    LockedForPostTest = 1,  // Day 14: 施測結束，強制鎖定後測門禁 (資產 5.png)
+    ActiveMonitoring = 0,   // Day 1 ~ 14: 正常監控採樣 (第 14 天 21:00 上傳成功前)
+    LockedForPostTest = 1,  // 第 14 天 21:00 上傳成功後或第 15 天起：等待後測問卷 (資產 5.png)，照常記錄與提醒
     CompletedUnlocked = 2   // 問卷填寫成功，已取得解鎖 Token (資產 6.png)
 };
 
@@ -30,9 +31,24 @@ public:
     // 上傳 JSON 的 status 欄位：Active / Locked / Completed
     static const char* statusLabel(StudyStatus status);
 
-    // 推進科研天數 (支援 Time-Warp 加速測試)
+    // 推進科研天數 (支援 Time-Warp 加速測試)；day 可大於 14 (例如 15 = 已過第 14 天)，
+    // 狀態依新天數重新計算 (已填寫問卷者不變)
     void setTimeWarpDay(int day);
     void advanceDay();
+
+    // 時鐘注入 (單元測試模擬第 14 天 21:00、第 15 天等)；傳入空函式恢復系統時鐘
+    using Clock = std::function<std::chrono::system_clock::time_point()>;
+    void setClock(Clock clock);
+
+    // 研究最後一天 (天數上限)；當天 21:00 上傳成功後或過了這一天即進入後測門禁
+    static constexpr int kFinalStudyDay = 14;
+
+    // 後測問卷待填寫 (門禁已鎖定且尚未取得憑證)
+    bool isPostTestPending() const;
+    // 是否該再提醒填寫問卷：待填寫，且從未提醒、已跨日或距上次提醒已滿 minIntervalSec 秒
+    bool shouldRemindPostTest(int64_t minIntervalSec) const;
+    void markPostTestReminded();
+    int64_t getLastPostTestReminderSec() const;
 
     // 觸發第 14 天施測結束門禁鎖定 (資產 5.png)
     void triggerPostStudyLock();
@@ -96,14 +112,20 @@ private:
     int m_lastSyncedDate = 0;
     int m_sensitivityLevel = 1;
     std::string m_studyGroup;
+    int64_t m_lastPostTestReminderSec = 0;
+    Clock m_clock;
     mutable std::mutex m_mutex;
 
     int refreshStudyProgressUnlocked();
     bool initializeUnlocked();
     void resetInMemoryUnlocked();
+    void warpToDayUnlocked(int day);
     static int toJdn(int y, int m, int d);
     static int fromJdn(int jdn);
-    static int getTodayDateInt();
+    std::chrono::system_clock::time_point nowUnlocked() const;
+    int64_t nowSecUnlocked() const;
+    int todayDateIntUnlocked() const;
+    static int dateIntOf(int64_t epochSec);
 
     void saveConfigUnlocked();
     void loadConfigUnlocked();

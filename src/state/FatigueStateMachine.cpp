@@ -357,8 +357,6 @@ SystemState FatigueStateMachine::getStateUnlocked() const {
     state.screeningRemainingSeconds = (m_cooldownState == CooldownState::FastScreening)
         ? std::max(0, static_cast<int>(std::ceil(m_screeningTimer))) : 0;
     state.awaySeconds = static_cast<int>(m_awayTimer);
-    state.studyDay = m_studyDay;
-    state.isStudyLocked = m_isStudyLocked;
     state.userPresent = m_userPresent;
     state.shouldCameraRun = shouldCameraRunUnlocked();
     state.lastSignals = m_lastSignals;
@@ -375,12 +373,6 @@ void FatigueStateMachine::reset() {
     m_lastScore = 0.0f;
     m_smoothedScore = 0.0f;
     m_awayResetApplied = false;
-}
-
-void FatigueStateMachine::setStudyProgress(int currentDay, bool isLocked) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_studyDay = currentDay;
-    m_isStudyLocked = isLocked;
 }
 
 std::string FatigueStateMachine::serialize(int64_t nowEpochSec) const {

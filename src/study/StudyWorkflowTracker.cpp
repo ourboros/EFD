@@ -33,34 +33,42 @@ int StudyWorkflowTracker::fromJdn(int jdn) {
     return y * 10000 + m * 100 + d;
 }
 
-int StudyWorkflowTracker::getTodayDateInt() {
-    auto nowTime = std::chrono::system_clock::now();
-    std::time_t nowT = std::chrono::system_clock::to_time_t(nowTime);
-    std::tm tmNow{};
+int StudyWorkflowTracker::dateIntOf(int64_t epochSec) {
+    std::time_t t = static_cast<std::time_t>(epochSec);
+    std::tm tmv{};
 #ifdef _WIN32
-    localtime_s(&tmNow, &nowT);
+    localtime_s(&tmv, &t);
 #else
-    localtime_r(&nowT, &tmNow);
+    localtime_r(&t, &tmv);
 #endif
-    return (tmNow.tm_year + 1900) * 10000 + (tmNow.tm_mon + 1) * 100 + tmNow.tm_mday;
+    return (tmv.tm_year + 1900) * 10000 + (tmv.tm_mon + 1) * 100 + tmv.tm_mday;
+}
+
+std::chrono::system_clock::time_point StudyWorkflowTracker::nowUnlocked() const {
+    return m_clock ? m_clock() : std::chrono::system_clock::now();
+}
+
+int64_t StudyWorkflowTracker::nowSecUnlocked() const {
+    return std::chrono::duration_cast<std::chrono::seconds>(nowUnlocked().time_since_epoch()).count();
+}
+
+int StudyWorkflowTracker::todayDateIntUnlocked() const {
+    return dateIntOf(nowSecUnlocked());
+}
+
+void StudyWorkflowTracker::setClock(Clock clock) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_clock = std::move(clock);
 }
 
 int StudyWorkflowTracker::refreshStudyProgressUnlocked() {
-    int todayDate = getTodayDateInt();
+    int todayDate = todayDateIntUnlocked();
     if (m_startDate <= 0) {
         if (m_studyStartTimestamp > 0) {
-            std::time_t startT = static_cast<std::time_t>(m_studyStartTimestamp);
-            std::tm tmStart{};
-#ifdef _WIN32
-            localtime_s(&tmStart, &startT);
-#else
-            localtime_r(&startT, &tmStart);
-#endif
-            m_startDate = (tmStart.tm_year + 1900) * 10000 + (tmStart.tm_mon + 1) * 100 + tmStart.tm_mday;
+            m_startDate = dateIntOf(m_studyStartTimestamp);
         } else {
             m_startDate = todayDate;
-            m_studyStartTimestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
+            m_studyStartTimestamp = nowSecUnlocked();
         }
     }
 
@@ -77,7 +85,7 @@ int StudyWorkflowTracker::refreshStudyProgressUnlocked() {
     int elapsedDays = jdnToday - jdnStart;
     if (elapsedDays < 0) elapsedDays = 0;
 
-    int calculatedDay = std::clamp(elapsedDays + 1, 1, 14);
+    int calculatedDay = std::clamp(elapsedDays + 1, 1, kFinalStudyDay);
 
     bool changed = false;
     if (m_status == StudyStatus::ActiveMonitoring) {
@@ -85,13 +93,16 @@ int StudyWorkflowTracker::refreshStudyProgressUnlocked() {
             m_currentDay = calculatedDay;
             changed = true;
         }
-        if (m_currentDay >= 14) {
+        // 後測門禁：第 14 天當晚 21:00 上傳成功 (已同步日期 = 今天) 後才鎖定，第 14 天整天的資料都會收集；
+        // 當晚未開機或上傳失敗時，過了第 14 天 (第 15 天 00:00 起) 一律鎖定，不會因上傳失敗永遠不跳問卷
+        const bool finalDayUploaded = (elapsedDays == kFinalStudyDay - 1) && (m_lastSyncedDate >= todayDate);
+        if (finalDayUploaded || elapsedDays >= kFinalStudyDay) {
             m_status = StudyStatus::LockedForPostTest;
             changed = true;
         }
     } else if (m_status == StudyStatus::LockedForPostTest) {
-        if (m_currentDay != 14) {
-            m_currentDay = 14;
+        if (m_currentDay != kFinalStudyDay) {
+            m_currentDay = kFinalStudyDay;
             changed = true;
         }
     }
@@ -133,6 +144,7 @@ void StudyWorkflowTracker::resetInMemoryUnlocked() {
     m_lastSyncedDate = 0;
     m_sensitivityLevel = 1;
     m_studyGroup.clear();
+    m_lastPostTestReminderSec = 0;
 }
 
 bool StudyWorkflowTracker::initialize() {
@@ -142,18 +154,17 @@ bool StudyWorkflowTracker::initialize() {
 
 bool StudyWorkflowTracker::initializeUnlocked() {
     loadConfigUnlocked();
-    int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t nowSec = nowSecUnlocked();
 
     if (m_subjectUuid.empty()) {
         m_subjectUuid = generateRandomUuid();
         m_studyStartTimestamp = nowSec;
-        m_startDate = getTodayDateInt();
+        m_startDate = todayDateIntUnlocked();
         m_currentDay = 1;
         m_status = StudyStatus::ActiveMonitoring;
     } else if (m_studyStartTimestamp <= 0) {
         m_studyStartTimestamp = nowSec;
-        m_startDate = getTodayDateInt();
+        m_startDate = todayDateIntUnlocked();
         m_currentDay = 1;
         m_status = StudyStatus::ActiveMonitoring;
     } else {
@@ -174,7 +185,36 @@ std::string StudyWorkflowTracker::getSubjectUuid() const {
 
 StudyStatus StudyWorkflowTracker::getStatus() const {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // 先依目前日期刷新：不依賴其他地方先呼叫 getCurrentDay() 才切換門禁 (相機休眠時也能及時鎖定)
+    const_cast<StudyWorkflowTracker*>(this)->refreshStudyProgressUnlocked();
     return m_status;
+}
+
+bool StudyWorkflowTracker::isPostTestPending() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const_cast<StudyWorkflowTracker*>(this)->refreshStudyProgressUnlocked();
+    return m_status == StudyStatus::LockedForPostTest && m_unlockToken.empty();
+}
+
+bool StudyWorkflowTracker::shouldRemindPostTest(int64_t minIntervalSec) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const_cast<StudyWorkflowTracker*>(this)->refreshStudyProgressUnlocked();
+    if (m_status != StudyStatus::LockedForPostTest || !m_unlockToken.empty()) return false;
+    if (m_lastPostTestReminderSec <= 0) return true;
+    const int64_t nowSec = nowSecUnlocked();
+    if (dateIntOf(m_lastPostTestReminderSec) != dateIntOf(nowSec)) return true;   // 每天至少提醒一次
+    return nowSec - m_lastPostTestReminderSec >= std::max<int64_t>(0, minIntervalSec);
+}
+
+void StudyWorkflowTracker::markPostTestReminded() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_lastPostTestReminderSec = nowSecUnlocked();
+    saveConfigUnlocked();
+}
+
+int64_t StudyWorkflowTracker::getLastPostTestReminderSec() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_lastPostTestReminderSec;
 }
 
 int StudyWorkflowTracker::getCurrentDay() const {
@@ -244,45 +284,34 @@ void StudyWorkflowTracker::setCloudSyncEndpoint(const std::string& endpoint) {
     saveConfigUnlocked();
 }
 
+void StudyWorkflowTracker::warpToDayUnlocked(int day) {
+    // day 可超過 14 (例如 15 = 已過第 14 天)，方便測試「當晚未上傳時隔天仍會鎖定」
+    day = std::clamp(day, 1, 60);
+    int todayDate = todayDateIntUnlocked();
+    int jdnToday = toJdn(todayDate / 10000, (todayDate % 10000) / 100, todayDate % 100);
+    m_startDate = fromJdn(jdnToday - (day - 1));
+    m_studyStartTimestamp = nowSecUnlocked() - static_cast<int64_t>(day - 1) * 86400;
+    // 依新天數重新判斷門禁 (已填寫問卷者維持完成)
+    if (m_status != StudyStatus::CompletedUnlocked) {
+        m_status = StudyStatus::ActiveMonitoring;
+        m_lastPostTestReminderSec = 0;
+    }
+    m_currentDay = std::clamp(day, 1, kFinalStudyDay);
+    refreshStudyProgressUnlocked();
+    saveConfigUnlocked();
+}
+
 void StudyWorkflowTracker::setTimeWarpDay(int day) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_currentDay = std::clamp(day, 1, 14);
-    int todayDate = getTodayDateInt();
-    int todayY = todayDate / 10000;
-    int todayM = (todayDate % 10000) / 100;
-    int todayD = todayDate % 100;
-    int jdnToday = toJdn(todayY, todayM, todayD);
-    int targetStartJdn = jdnToday - (m_currentDay - 1);
-    m_startDate = fromJdn(targetStartJdn);
-
-    int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    m_studyStartTimestamp = nowSec - static_cast<int64_t>(m_currentDay - 1) * 86400;
-    if (m_currentDay >= 14 && m_status == StudyStatus::ActiveMonitoring) {
-        m_status = StudyStatus::LockedForPostTest;
-    }
-    saveConfigUnlocked();
+    warpToDayUnlocked(day);
 }
 
 void StudyWorkflowTracker::advanceDay() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    int targetDay = m_currentDay < 14 ? m_currentDay + 1 : 14;
-    m_currentDay = targetDay;
-    int todayDate = getTodayDateInt();
-    int todayY = todayDate / 10000;
-    int todayM = (todayDate % 10000) / 100;
-    int todayD = todayDate % 100;
-    int jdnToday = toJdn(todayY, todayM, todayD);
-    int targetStartJdn = jdnToday - (m_currentDay - 1);
-    m_startDate = fromJdn(targetStartJdn);
-
-    int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    m_studyStartTimestamp = nowSec - static_cast<int64_t>(m_currentDay - 1) * 86400;
-    if (m_currentDay >= 14 && m_status == StudyStatus::ActiveMonitoring) {
-        m_status = StudyStatus::LockedForPostTest;
-    }
-    saveConfigUnlocked();
+    int todayDate = todayDateIntUnlocked();
+    int elapsed = toJdn(todayDate / 10000, (todayDate % 10000) / 100, todayDate % 100)
+                - toJdn(m_startDate / 10000, (m_startDate % 10000) / 100, m_startDate % 100);
+    warpToDayUnlocked(std::max(0, elapsed) + 2);
 }
 
 void StudyWorkflowTracker::triggerPostStudyLock() {
@@ -317,6 +346,8 @@ int StudyWorkflowTracker::getLastSyncedDate() const {
 void StudyWorkflowTracker::setLastSyncedDate(int dateInt) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_lastSyncedDate = dateInt;
+    // 第 14 天 21:00 上傳成功即進入後測門禁
+    refreshStudyProgressUnlocked();
     saveConfigUnlocked();
 }
 
@@ -384,13 +415,13 @@ void StudyWorkflowTracker::setStartDate(int dateInt) {
 void StudyWorkflowTracker::resetStudy(const std::string& newUuid) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_subjectUuid = newUuid.empty() ? generateRandomUuid() : newUuid;
-    m_studyStartTimestamp = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    m_startDate = getTodayDateInt();
+    m_studyStartTimestamp = nowSecUnlocked();
+    m_startDate = todayDateIntUnlocked();
     m_currentDay = 1;
     m_status = StudyStatus::ActiveMonitoring;
     m_unlockToken.clear();
     m_lastSyncedDate = 0;
+    m_lastPostTestReminderSec = 0;
     saveConfigUnlocked();
 }
 
@@ -413,7 +444,8 @@ void StudyWorkflowTracker::saveConfigUnlocked() {
         << "  \"cloudSyncEndpoint\": \"" << m_cloudSyncEndpoint << "\",\n"
         << "  \"lastSyncedDate\": " << m_lastSyncedDate << ",\n"
         << "  \"sensitivityLevel\": " << m_sensitivityLevel << ",\n"
-        << "  \"studyGroup\": \"" << m_studyGroup << "\"\n"
+        << "  \"studyGroup\": \"" << m_studyGroup << "\",\n"
+        << "  \"lastPostTestReminder\": " << m_lastPostTestReminderSec << "\n"
         << "}\n";
 }
 
@@ -461,6 +493,7 @@ void StudyWorkflowTracker::loadConfigUnlocked() {
             else if (key == "lastSyncedDate") m_lastSyncedDate = std::stoi(val);
             else if (key == "sensitivityLevel") m_sensitivityLevel = std::clamp(std::stoi(val), 0, 2);
             else if (key == "studyGroup") m_studyGroup = (val == "A" || val == "B") ? val : std::string();
+            else if (key == "lastPostTestReminder") m_lastPostTestReminderSec = std::stoll(val);
         } catch (const std::exception&) {
             std::cerr << "[StudyWorkflowTracker] 設定欄位損毀，已略過: " << key << "\n";
         }

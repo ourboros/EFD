@@ -78,9 +78,6 @@ public:
     int getSensitivity() const;
     float getSevereThreshold() const;
 
-    // 模擬或設定 14 天實驗進度
-    void setStudyProgress(int currentDay, bool isLocked);
-
     // 冷卻狀態持久化：App 重啟後延續冷卻倒數
     // 關閉期間 >= 離座清零秒數時，比照離座規則清零
     std::string serialize(int64_t nowEpochSec) const;
@@ -118,8 +115,6 @@ private:
     FatigueSignals m_lastSignals;
     FatigueBreakdown m_lastBreakdown;
 
-    int   m_studyDay = 1;
-    bool  m_isStudyLocked = false;
     bool  m_userPresent = false;
     bool  m_awayResetApplied = false;
 

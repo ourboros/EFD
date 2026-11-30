@@ -16,6 +16,7 @@
 #include <fstream>
 #include <tuple>
 #include <limits>
+#include <memory>
 
 #include "efd/types.hpp"
 #include "analysis/FeatureExtractor.hpp"
@@ -1677,10 +1678,16 @@ void testStudyWorkflowTrackerAndGatekeeper() {
     assert(tracker.getCurrentDay() == 13);
     assert(tracker.getStatus() == efd::StudyStatus::ActiveMonitoring);
 
-    // 推進至第 14 天 -> 觸發期滿門禁 (資產 5.png)
+    // 推進至第 14 天：當晚 21:00 上傳成功前仍照常收集資料
     tracker.advanceDay();
     assert(tracker.getCurrentDay() == 14);
+    assert(tracker.getStatus() == efd::StudyStatus::ActiveMonitoring);
+    assert(!tracker.isPostTestPending());
+
+    // 第 14 天當日上傳成功 -> 觸發期滿門禁 (資產 5.png)
+    tracker.setLastSyncedDate(dateIntDaysAgo(0));
     assert(tracker.getStatus() == efd::StudyStatus::LockedForPostTest);
+    assert(tracker.isPostTestPending());
 
     // 提交後測問卷 -> 驗證事務型解鎖 (資產 6.png)
     std::string token = tracker.submitQuestionnaire("Q1:Yes,Q2:5,Q3:Safe");
@@ -1688,8 +1695,121 @@ void testStudyWorkflowTrackerAndGatekeeper() {
     assert(tracker.getStatus() == efd::StudyStatus::CompletedUnlocked);
     assert(tracker.getUnlockToken() == token);
 
+    assert(!tracker.isPostTestPending());
+
     std::remove("test_study_config.json");
     std::cout << " [PASS] (門禁觸發正常, 解鎖 Token: " << token << ")\n";
+}
+
+// 以本地時間建立時間點 (時鐘注入用)
+static std::chrono::system_clock::time_point localTimePoint(int y, int mo, int d, int h, int mi) {
+    std::tm tmv{};
+    tmv.tm_year = y - 1900;
+    tmv.tm_mon = mo - 1;
+    tmv.tm_mday = d;
+    tmv.tm_hour = h;
+    tmv.tm_min = mi;
+    tmv.tm_isdst = -1;
+    return std::chrono::system_clock::from_time_t(std::mktime(&tmv));
+}
+
+void testPostTestGateTimingAndReminders() {
+    std::cout << "[TEST] 40. 測試後測門禁時機 (第 14 天 21:00 上傳後 / 第 15 天起) 與每日提醒...";
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "efd_test_post_test_gate";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    auto now = std::make_shared<std::chrono::system_clock::time_point>();
+    auto clock = [now]() { return *now; };
+
+    // 1. 第 14 天當晚上傳成功 -> 鎖定；之前整天照常收集
+    {
+        const std::string cfg = (dir / "cfg_upload.json").string();
+        efd::StudyWorkflowTracker t(cfg);
+        t.setClock(clock);
+        *now = localTimePoint(2026, 3, 1, 10, 0);   // 第 1 天
+        t.resetStudy("SUBJ-GATE-0001");
+        assert(t.initialize());
+        assert(t.getCurrentDay() == 1);
+
+        *now = localTimePoint(2026, 3, 13, 23, 0);  // 第 13 天
+        t.setLastSyncedDate(20260313);              // 第 13 天的上傳不會觸發門禁
+        assert(t.getCurrentDay() == 13);
+        assert(t.getStatus() == efd::StudyStatus::ActiveMonitoring);
+
+        *now = localTimePoint(2026, 3, 14, 20, 59); // 第 14 天 21:00 前
+        assert(t.getCurrentDay() == 14);
+        assert(t.getStatus() == efd::StudyStatus::ActiveMonitoring);
+        assert(!t.isPostTestPending());
+        assert(!t.shouldRemindPostTest(0));
+
+        *now = localTimePoint(2026, 3, 14, 21, 1);  // 21:00 上傳成功
+        t.setLastSyncedDate(20260314);
+        assert(t.getStatus() == efd::StudyStatus::LockedForPostTest);
+        assert(t.isPostTestPending());
+
+        // 提醒節流：首次立即提醒，2 小時內不重複，滿 2 小時或跨日再提醒
+        assert(t.shouldRemindPostTest(2 * 3600));
+        t.markPostTestReminded();
+        assert(!t.shouldRemindPostTest(2 * 3600));
+        *now = localTimePoint(2026, 3, 14, 22, 30);
+        assert(!t.shouldRemindPostTest(2 * 3600));
+        *now = localTimePoint(2026, 3, 14, 23, 2);
+        assert(t.shouldRemindPostTest(2 * 3600));
+        t.markPostTestReminded();
+        *now = localTimePoint(2026, 3, 15, 0, 5);   // 跨日 (第 15 天) 一定再提醒
+        assert(t.shouldRemindPostTest(24 * 3600));
+        assert(t.getCurrentDay() == 14);            // 天數停在 14
+
+        // 重新載入：門禁狀態與上次提醒時間保留
+        efd::StudyWorkflowTracker reloaded(cfg);
+        reloaded.setClock(clock);
+        assert(reloaded.initialize());
+        assert(reloaded.getStatus() == efd::StudyStatus::LockedForPostTest);
+        assert(reloaded.getLastPostTestReminderSec() > 0);
+
+        // 填寫問卷後不再提醒，之後再久也維持完成
+        reloaded.submitQuestionnaire("Study_Post_Survey_Completed");
+        assert(!reloaded.isPostTestPending());
+        assert(!reloaded.shouldRemindPostTest(0));
+        *now = localTimePoint(2026, 4, 20, 12, 0);
+        assert(reloaded.getStatus() == efd::StudyStatus::CompletedUnlocked);
+    }
+
+    // 2. 第 14 天當晚未上傳 (關機或上傳失敗) -> 第 15 天 00:00 一律鎖定，第 30 天仍持續提醒
+    {
+        efd::StudyWorkflowTracker t((dir / "cfg_no_upload.json").string());
+        t.setClock(clock);
+        *now = localTimePoint(2026, 1, 25, 9, 0);   // 跨月：第 14 天 = 2/7
+        t.resetStudy("SUBJ-GATE-0002");
+        *now = localTimePoint(2026, 2, 7, 23, 59);
+        assert(t.getCurrentDay() == 14);
+        assert(t.getStatus() == efd::StudyStatus::ActiveMonitoring);
+        *now = localTimePoint(2026, 2, 8, 0, 0);
+        assert(t.getStatus() == efd::StudyStatus::LockedForPostTest);
+        assert(t.getCurrentDay() == 14);
+        t.markPostTestReminded();
+        *now = localTimePoint(2026, 2, 23, 21, 0);  // 第 30 天
+        assert(t.isPostTestPending());
+        assert(t.shouldRemindPostTest(24 * 3600));
+    }
+
+    // 3. 時間跳轉 (debug)：可跳到第 15 天測試隔日鎖定，跳回第 5 天則恢復收集
+    {
+        efd::StudyWorkflowTracker t((dir / "cfg_warp.json").string());
+        t.setClock(clock);
+        *now = localTimePoint(2026, 5, 10, 15, 0);
+        t.resetStudy("SUBJ-GATE-0003");
+        t.setTimeWarpDay(14);
+        assert(t.getStatus() == efd::StudyStatus::ActiveMonitoring);
+        t.setTimeWarpDay(15);
+        assert(t.getStatus() == efd::StudyStatus::LockedForPostTest && t.getCurrentDay() == 14);
+        t.setTimeWarpDay(5);
+        assert(t.getStatus() == efd::StudyStatus::ActiveMonitoring && t.getCurrentDay() == 5);
+    }
+
+    fs::remove_all(dir);
+    std::cout << " [PASS]\n";
 }
 
 void testNetworkSyncWorker() {
@@ -2101,7 +2221,8 @@ int main() {
     testCrossoverGroupsAndStudyLog();
     testAbsenceProbing();
     testGazeAndNonClosureFatigue();
+    testPostTestGateTimingAndReminders();
 
-    std::cout << "\n[ALL TESTS PASSED] 全部 39 項測試順利通過！\n";
+    std::cout << "\n[ALL TESTS PASSED] 全部 40 項測試順利通過！\n";
     return 0;
 }
