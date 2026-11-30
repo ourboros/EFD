@@ -87,6 +87,9 @@ public class EfdSyncManager {
                     prefs.edit().putInt(KEY_LAST_SUCCESS_SYNC_DATE, markDate).apply();
                     Log.i(TAG, "資料同步至 Google 試算表成功，標記日期 " + markDate);
                     cancelRetryAlarm(appContext);
+                    // 回報 C++：第 14 天當晚上傳成功即進入後測門禁，並立即提醒填寫問卷
+                    EfdNativeBridge.markDailySynced(markDate);
+                    EfdPostTestManager.remindIfDue(appContext, EfdPostTestManager.REMIND_INTERVAL_SEC, false);
                 } else {
                     Log.w(TAG, "資料同步上傳失敗，設定 10 分鐘後重試: " + responseMessage);
                     scheduleRetryAlarm(appContext);
@@ -95,7 +98,35 @@ public class EfdSyncManager {
         });
     }
 
-    private static void scheduleRetryAlarm(Context context) {
+    // 每日 21:00 同步鬧鐘 (requestCode 2100)；同時是後測問卷的每日提醒時機
+    static PendingIntent nightlyAlarmIntent(Context context) {
+        Intent alarmIntent = new Intent(context, EfdSyncAlarmReceiver.class);
+        return PendingIntent.getBroadcast(context, 2100, alarmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0));
+    }
+
+    /** 註冊每日 21:00 鬧鐘。鬧鐘在重新開機後會被系統清除，開機與服務啟動時都要重新註冊。 */
+    public static void scheduleNightlyAlarm(Context context) {
+        try {
+            Calendar cal = Calendar.getInstance();
+            cal.set(Calendar.HOUR_OF_DAY, 21);
+            cal.set(Calendar.MINUTE, 0);
+            cal.set(Calendar.SECOND, 0);
+            if (cal.getTimeInMillis() < System.currentTimeMillis()) {
+                cal.add(Calendar.DAY_OF_YEAR, 1);
+            }
+            AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.setInexactRepeating(AlarmManager.RTC_WAKEUP, cal.getTimeInMillis(),
+                        AlarmManager.INTERVAL_DAY, nightlyAlarmIntent(context));
+                Log.i(TAG, "每日 21:00 同步鬧鐘註冊成功，下次執行時間: " + cal.getTime());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "註冊 21:00 鬧鐘失敗: " + t.getMessage());
+        }
+    }
+
+    static void scheduleRetryAlarm(Context context) {
         try {
             AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             if (alarmManager == null) return;
@@ -114,7 +145,7 @@ public class EfdSyncManager {
         }
     }
 
-    private static void cancelRetryAlarm(Context context) {
+    static void cancelRetryAlarm(Context context) {
         try {
             AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             if (alarmManager == null) return;

@@ -37,7 +37,7 @@ public class EfdWatchdogReceiver extends BroadcastReceiver {
         }
     }
 
-    private static PendingIntent pendingIntent(Context context) {
+    static PendingIntent pendingIntent(Context context) {
         Intent intent = new Intent(context, EfdWatchdogReceiver.class);
         return PendingIntent.getBroadcast(context, REQUEST_CODE, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0));
@@ -45,6 +45,14 @@ public class EfdWatchdogReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (EfdPostTestManager.isStudyCompleted(context)) {
+            return; // 研究已完成
+        }
+        int nowHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        if (nowHour >= 9 && nowHour < 22) {
+            // 後測問卷待填寫：即使偵測服務已被系統關閉也要提醒 (每天第一次、之後每 4 小時)
+            EfdPostTestManager.remindIfDue(context, EfdPostTestManager.REMIND_INTERVAL_SEC, true);
+        }
         if (EfdForegroundService.getInstance() != null) {
             return; // 服務仍在執行
         }

@@ -699,6 +699,48 @@ Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeGetCurrentDay(JNIEnv* /*e
     return static_cast<jint>(engine->getStudyTracker().getCurrentDay());
 }
 
+// 研究狀態 "Active" / "Locked" / "Completed"；引擎未啟動時為空字串
+JNIEXPORT jstring JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeGetStudyStatus(JNIEnv* env, jclass /*clazz*/) {
+    auto engine = currentEngine();
+    if (!engine) return env->NewStringUTF("");
+    return env->NewStringUTF(efd::StudyWorkflowTracker::statusLabel(engine->getStudyTracker().getStatus()));
+}
+
+// 後測問卷待填寫 (第 14 天 21:00 上傳成功後或第 15 天起，且尚未填寫)
+JNIEXPORT jboolean JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeIsPostTestPending(JNIEnv* /*env*/, jclass /*clazz*/) {
+    auto engine = currentEngine();
+    return (engine && engine->getStudyTracker().isPostTestPending()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeShouldRemindPostTest(JNIEnv* /*env*/, jclass /*clazz*/, jlong minIntervalSec) {
+    auto engine = currentEngine();
+    return (engine && engine->getStudyTracker().shouldRemindPostTest(static_cast<int64_t>(minIntervalSec))) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeMarkPostTestReminded(JNIEnv* /*env*/, jclass /*clazz*/) {
+    if (auto engine = currentEngine()) engine->getStudyTracker().markPostTestReminded();
+}
+
+// Java EfdSyncManager 上傳成功後回報標記日期 (YYYYMMDD)：第 14 天當晚上傳成功即進入後測門禁
+JNIEXPORT void JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeMarkDailySynced(JNIEnv* /*env*/, jclass /*clazz*/, jint dateInt) {
+    if (auto engine = currentEngine()) engine->getStudyTracker().setLastSyncedDate(static_cast<int>(dateInt));
+}
+
+// 僅供 debug 版時間跳轉 (EfdDebugReceiver)：day 可大於 14
+JNIEXPORT void JNICALL
+Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeDebugSetStudyDay(JNIEnv* /*env*/, jclass /*clazz*/, jint day) {
+    if (auto engine = currentEngine()) {
+        engine->getStudyTracker().setTimeWarpDay(static_cast<int>(day));
+        LOGI("[debug] 研究天數跳轉到第 %d 天，狀態 %s", static_cast<int>(day),
+             efd::StudyWorkflowTracker::statusLabel(engine->getStudyTracker().getStatus()));
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_efd_eyefatiguedetection_EfdNativeBridge_nativeGetCloudSyncPayloadJson(JNIEnv* env, jobject /*thiz*/) {
     auto engine = currentEngine();

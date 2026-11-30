@@ -107,6 +107,21 @@ public class EfdForegroundService extends LifecycleService {
         Log.i(TAG, "EfdForegroundService onCreate");
 
         mHudManager = new EfdNotificationHudManager(this);
+        // 已填寫後測問卷：研究結束，不再偵測。以 startForegroundService 啟動時仍須先呼叫 startForeground，
+        // 否則系統會判定逾時讓 App 閃退
+        if (EfdPostTestManager.isStudyCompleted(this)) {
+            Log.i(TAG, "研究已完成，不啟動偵測");
+            if (enterForeground()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                } else {
+                    stopForeground(true);
+                }
+            }
+            stopSelf();
+            return;
+        }
+
         if (!enterForeground()) {
             // 沒有相機權限，或服務被系統關閉後在背景自動重啟 (Android 14+ 不允許從背景啟動相機類型前景服務)：
             // 無法繼續偵測，必須讓使用者知道，否則之後完全不會再有任何疲勞提醒
@@ -124,7 +139,7 @@ public class EfdForegroundService extends LifecycleService {
         mCameraManager.startCamera();
         registerScreenStateReceiver();
 
-        scheduleNightlySyncAlarm();
+        EfdSyncManager.scheduleNightlyAlarm(this);
 
         mHandler = new Handler(Looper.getMainLooper());
         startTelemetryLoop();
@@ -203,36 +218,6 @@ public class EfdForegroundService extends LifecycleService {
         }
     }
 
-    private void scheduleNightlySyncAlarm() {
-        try {
-            java.util.Calendar cal = java.util.Calendar.getInstance();
-            cal.set(java.util.Calendar.HOUR_OF_DAY, 21);
-            cal.set(java.util.Calendar.MINUTE, 0);
-            cal.set(java.util.Calendar.SECOND, 0);
-            if (cal.getTimeInMillis() < System.currentTimeMillis()) {
-                cal.add(java.util.Calendar.DAY_OF_YEAR, 1);
-            }
-
-            Intent alarmIntent = new Intent(this, EfdSyncAlarmReceiver.class);
-            android.app.PendingIntent pendingIntent = android.app.PendingIntent.getBroadcast(
-                    this, 2100, alarmIntent,
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M ? android.app.PendingIntent.FLAG_IMMUTABLE : 0));
-
-            android.app.AlarmManager alarmManager = (android.app.AlarmManager) getSystemService(android.content.Context.ALARM_SERVICE);
-            if (alarmManager != null) {
-                alarmManager.setInexactRepeating(
-                        android.app.AlarmManager.RTC_WAKEUP,
-                        cal.getTimeInMillis(),
-                        android.app.AlarmManager.INTERVAL_DAY,
-                        pendingIntent
-                );
-                Log.i(TAG, "每日 21:00 (9 PM) 背景自動同步鬧鐘註冊成功！預計下次執行時間: " + cal.getTime());
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "註冊 21:00 鬧鐘失敗: " + t.getMessage());
-        }
-    }
-
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         super.onStartCommand(intent, flags, startId);
@@ -300,6 +285,9 @@ public class EfdForegroundService extends LifecycleService {
                     if (now - mLastSyncCheckMs >= SYNC_CHECK_INTERVAL_MS) {
                         mLastSyncCheckMs = now;
                         EfdSyncManager.checkAndPerformDailySync(EfdForegroundService.this, "EfdForegroundService");
+                        // 後測問卷待填寫：每天第一次檢查、之後每 4 小時提醒 (照常記錄與提醒，直到填寫完成)
+                        EfdPostTestManager.remindIfDue(EfdForegroundService.this,
+                                EfdPostTestManager.REMIND_INTERVAL_SEC, false);
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "Telemetry loop error: " + t.getMessage());

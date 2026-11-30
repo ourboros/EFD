@@ -289,6 +289,69 @@ public class EfdNativeBridge {
         }
     }
 
+    // 研究狀態 "Active" / "Locked" / "Completed"；引擎未啟動時為空字串
+    public static String getStudyStatus() {
+        if (!sLibraryLoaded) return "";
+        try {
+            String s = nativeGetStudyStatus();
+            return s == null ? "" : s;
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeGetStudyStatus failed: " + t.getMessage(), t);
+            return "";
+        }
+    }
+
+    // 後測問卷待填寫；引擎未啟動時回傳 false
+    public static boolean isPostTestPending() {
+        if (!sLibraryLoaded) return false;
+        try {
+            return nativeIsPostTestPending();
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeIsPostTestPending failed: " + t.getMessage(), t);
+            return false;
+        }
+    }
+
+    // 待填寫，且從未提醒、已跨日或距上次提醒已滿 minIntervalSec 秒
+    public static boolean shouldRemindPostTest(long minIntervalSec) {
+        if (!sLibraryLoaded) return false;
+        try {
+            return nativeShouldRemindPostTest(minIntervalSec);
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeShouldRemindPostTest failed: " + t.getMessage(), t);
+            return false;
+        }
+    }
+
+    public static void markPostTestReminded() {
+        if (!sLibraryLoaded) return;
+        try {
+            nativeMarkPostTestReminded();
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeMarkPostTestReminded failed: " + t.getMessage(), t);
+        }
+    }
+
+    // 每日上傳成功的標記日期 (YYYYMMDD)；第 14 天當晚上傳成功即進入後測門禁
+    public static void markDailySynced(int dateInt) {
+        if (!sLibraryLoaded) return;
+        try {
+            nativeMarkDailySynced(dateInt);
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeMarkDailySynced failed: " + t.getMessage(), t);
+        }
+    }
+
+    // 僅供 debug 版時間跳轉
+    public static void debugSetStudyDay(int day) {
+        if (!sLibraryLoaded || !BuildConfig.DEBUG) return;
+        try {
+            nativeDebugSetStudyDay(day);
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeDebugSetStudyDay failed: " + t.getMessage(), t);
+        }
+    }
+
     public static String getCloudSyncPayloadJson() {
         if (!sLibraryLoaded) return "";
         try {
@@ -330,6 +393,12 @@ public class EfdNativeBridge {
     private static native String nativeGetSubjectUuid();
     private static native int nativeGetCurrentDay();
     private static native String nativeGetCloudSyncPayloadJson();
+    private static native String nativeGetStudyStatus();
+    private static native boolean nativeIsPostTestPending();
+    private static native boolean nativeShouldRemindPostTest(long minIntervalSec);
+    private static native void nativeMarkPostTestReminded();
+    private static native void nativeMarkDailySynced(int dateInt);
+    private static native void nativeDebugSetStudyDay(int day);
     private static native String nativeSubmitQuestionnaire(String surveyData);
     private static native String nativeGetUnlockToken();
     private static native void nativeSetSensitivity(int level);

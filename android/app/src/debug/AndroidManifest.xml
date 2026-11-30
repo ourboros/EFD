@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 僅 debug 版：adb 時間跳轉 (測試後測問卷門禁)，正式版不含此入口 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".EfdDebugReceiver"
+            android:enabled="true"
+            android:exported="true" />
+    </application>
+</manifest>

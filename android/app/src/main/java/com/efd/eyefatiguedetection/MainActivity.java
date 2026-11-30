@@ -79,6 +79,11 @@ public class MainActivity extends AppCompatActivity {
     private boolean mLastCalibrationOk = false;
     private boolean mIsResumed = false;
 
+    // 後測問卷門禁：受試者按「返回即時監控中心」後，本次回到前景期間不再自動切回問卷頁 (下次開啟 App 再顯示)
+    private boolean mPostTestGateDismissed = false;
+    // 由問卷通知開啟：問卷待填寫時一律切到問卷頁
+    private boolean mOpenPostTestRequested = false;
+
     private static final String CHANNEL_ID = "efd_fatigue_alerts";
     private static final int PERMISSION_REQ_CODE = 1001;
 
@@ -87,6 +92,8 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
 
         mHandler = new Handler(Looper.getMainLooper());
+        mOpenPostTestRequested = getIntent() != null
+                && getIntent().getBooleanExtra(EfdPostTestManager.EXTRA_OPEN_POST_TEST, false);
 
         try {
             mVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
@@ -171,6 +178,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startForegroundMonitoringService() {
+        if (EfdPostTestManager.isStudyCompleted(this)) {
+            Log.i(TAG, "研究已完成 (已填寫後測問卷)，不啟動偵測服務");
+            return;
+        }
         try {
             // 使用者自行開啟 App：恢復偵測 (清除先前從通知「停止偵測」的狀態)
             EfdForegroundService.setStoppedByUser(this, false);
@@ -237,7 +248,11 @@ public class MainActivity extends AppCompatActivity {
 
         // 讀取是否曾進行過監測，若已監測過則直接進入即時監控中心
         SharedPreferences prefs = getSharedPreferences("efd_prefs", MODE_PRIVATE);
-        if (prefs.getBoolean("has_calibrated", false)) {
+        if (EfdPostTestManager.isStudyCompleted(this)) {
+            // 已填寫後測問卷：研究結束
+            mCurrentStage = UIStage.QuestionnaireSubmitted;
+        } else if (prefs.getBoolean("has_calibrated", false)) {
+            // 問卷待填寫時由遙測輪詢 (引擎啟動後) 切換到問卷頁
             mCurrentStage = UIStage.MainDashboard;
         } else {
             mCurrentStage = UIStage.Welcome;
@@ -1252,6 +1267,27 @@ public class MainActivity extends AppCompatActivity {
     // -------------------------------------------------------------------------
     // 階段 8：後測介面 (問卷連結與狀態解鎖)
     // -------------------------------------------------------------------------
+    /**
+     * 問卷待填寫：切到問卷頁。校準流程進行中不打斷；受試者本次已按「返回」則等下次開啟 App
+     * (由問卷通知開啟時一律顯示)。
+     * @return 是否切換了頁面
+     */
+    private boolean maybeShowPostTestGate() {
+        if (mCurrentStage == UIStage.StudyCompletedGate || mCurrentStage == UIStage.QuestionnaireSubmitted) {
+            return false;
+        }
+        if (!mOpenPostTestRequested) {
+            if (mPostTestGateDismissed) return false;
+            if (mCurrentStage != UIStage.MainDashboard && mCurrentStage != UIStage.SettingsPanel) return false;
+        }
+        mOpenPostTestRequested = false;
+        // 問卷頁本身就是提醒：通知改從現在起算，避免剛看到問卷頁又跳通知
+        EfdNativeBridge.markPostTestReminded();
+        EfdPostTestManager.cancelNotification(this);
+        setStage(UIStage.StudyCompletedGate);
+        return true;
+    }
+
     private void renderStudyGateScreen() {
         LinearLayout layout = createMintPage(true);
         addPageTitle(layout, "14 天施測已完成", 24);
@@ -1259,25 +1295,31 @@ public class MainActivity extends AppCompatActivity {
 
         addInfoCard(layout, "請填寫後測問卷",
                 "點擊下方按鈕前往 Google 表單填寫後測問卷，完成後即結束本次實驗流程。\n"
-                + "問卷網址：https://forms.gle/y5f1jTnrrtsxz65G9");
+                + "填寫前 EFD 會照常偵測與提醒；填寫後就會停止偵測，之後可以解除安裝。\n"
+                + "問卷網址：" + EfdPostTestManager.SURVEY_URL);
 
         Button surveyBtn = dashButton("前往填寫後測問卷 (Google 表單)", C_WHITE, C_MINT, 24);
         surveyBtn.setOnClickListener(v -> {
             try {
                 android.content.Intent intent = new android.content.Intent(
                         android.content.Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://forms.gle/y5f1jTnrrtsxz65G9"));
+                        android.net.Uri.parse(EfdPostTestManager.SURVEY_URL));
                 startActivity(intent);
             } catch (Throwable t) {
                 Log.w(TAG, "Error opening survey URL: " + t.getMessage());
             }
-            EfdNativeBridge.submitQuestionnaire("Study_Post_Survey_Completed");
+            // 產生憑證 -> 上傳完成狀態 -> 停止偵測與背景鬧鐘
+            releasePreviewFromService();
+            EfdPostTestManager.completeStudy(this);
             setStage(UIStage.QuestionnaireSubmitted);
         });
         layout.addView(surveyBtn);
 
-        Button returnBtn = dashButton("返回即時監控中心", "#33FFFFFF", C_WHITE, 10);
-        returnBtn.setOnClickListener(v -> setStage(UIStage.MainDashboard));
+        Button returnBtn = dashButton("稍後填寫，返回即時監控中心", "#33FFFFFF", C_WHITE, 10);
+        returnBtn.setOnClickListener(v -> {
+            mPostTestGateDismissed = true;
+            setStage(UIStage.MainDashboard);
+        });
         layout.addView(returnBtn);
     }
 
@@ -1289,7 +1331,9 @@ public class MainActivity extends AppCompatActivity {
         addPageTitle(layout, "問卷已成功送出！", 24);
         addPageSubtitle(layout, "感謝你 14 天以來的協助");
 
-        String unlockToken = EfdNativeBridge.getUnlockToken();
+        // 研究完成後引擎已停止，憑證直接讀設定檔
+        String unlockToken = EfdPostTestManager.readUnlockToken(this);
+        if (unlockToken.isEmpty()) unlockToken = EfdNativeBridge.getUnlockToken();
         addInfoCard(layout, "科研憑證",
                 (unlockToken.isEmpty() ? "尚未取得" : unlockToken)
                 + "\n\n現在你可以關閉或解除安裝本系統。");
@@ -1385,6 +1429,10 @@ public class MainActivity extends AppCompatActivity {
                             }
                         }
                     } else {
+                        if (obj.optBoolean("postTestPending", false) && maybeShowPostTestGate()) {
+                            mHandler.postDelayed(this, 100);
+                            return;
+                        }
                         if (!mCalibrationChecked && mCurrentStage == UIStage.MainDashboard) {
                             mCalibrationChecked = true;
                             if (!EfdNativeBridge.hasSavedCalibration()) showRecalibrationNeededDialog();
@@ -1662,7 +1710,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         mIsResumed = true;
+        mPostTestGateDismissed = false;
         // 服務被系統關閉後，使用者點通知回到 App：Activity 在前景時可重新啟動相機類型前景服務
+        // (研究已完成時 startForegroundMonitoringService 不會啟動)
         if (EfdForegroundService.getInstance() == null &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startForegroundMonitoringService();
@@ -1685,6 +1735,15 @@ public class MainActivity extends AppCompatActivity {
         }
         if (mCurrentStage == UIStage.MainDashboard) {
             renderCurrentStage(); // 重新綁定相機預覽
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra(EfdPostTestManager.EXTRA_OPEN_POST_TEST, false)) {
+            mOpenPostTestRequested = true;   // 遙測輪詢確認問卷待填寫後切換
         }
     }
 

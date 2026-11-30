@@ -38,6 +38,13 @@ public class EfdHttpSyncBridge {
                     return;
                 }
 
+                // debug 版 (測試機) 不寫入研究試算表，避免測試資料混入受試者資料；視同上傳成功以走完整流程
+                if (BuildConfig.DEBUG) {
+                    Log.i(TAG, "[debug] 不上傳研究試算表 (" + jsonStr.length() + " 字元)，視同成功:\n" + jsonStr);
+                    if (callback != null) callback.onSyncResult(true, "debug: upload skipped");
+                    return;
+                }
+
                 Log.i(TAG, "正在發送全欄位 Google 試算表 JSON 封裝:\n" + jsonStr);
 
                 URL url = new URL(GOOGLE_SHEETS_ENDPOINT);

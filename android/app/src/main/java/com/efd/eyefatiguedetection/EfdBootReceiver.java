@@ -21,8 +21,22 @@ public class EfdBootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) ||
             Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
 
+            if (EfdPostTestManager.isCompletionUploadPending(context)) {
+                EfdPostTestManager.uploadCompletion(context);
+            }
+            // 已填寫後測問卷：研究結束，不再恢復偵測
+            if (EfdPostTestManager.isStudyCompleted(context)) {
+                Log.i(TAG, "研究已完成，開機後不恢復偵測");
+                return;
+            }
+
+            // 鬧鐘在重新開機後會被清除：先註冊 21:00 同步 (兼後測問卷提醒) 與看門狗，
+            // 使用者沒點通知開始偵測時，第 14 天以後仍會提醒填寫問卷
+            EfdPostTestManager.scheduleBackgroundAlarms(context);
+
             // 開機時檢查是否有未上傳的資料 (統一經由 EfdSyncManager，避免重複上傳)
             EfdSyncManager.checkAndPerformDailySync(context, "EfdBootReceiver");
+            EfdPostTestManager.remindIfDue(context, EfdPostTestManager.REMIND_INTERVAL_SEC, true);
 
             // 使用者從通知主動停止偵測：開機後不自動恢復，等使用者自行開啟 App
             if (EfdForegroundService.isStoppedByUser(context)) {
