@@ -187,6 +187,125 @@ bool PlatformLifecycleAdapter::refreshAutoStartPath() {
 #endif
 }
 
+#ifdef _WIN32
+namespace {
+const wchar_t* kDailyTaskName = L"EFD_DailyLaunch";
+const wchar_t* kEfdRegKey = L"Software\\EFD";
+const wchar_t* kAutoStartDefaultValue = L"AutoStartDefaultApplied";
+
+std::wstring xmlEscape(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        switch (c) {
+        case L'&': out += L"&amp;"; break;
+        case L'<': out += L"&lt;"; break;
+        case L'>': out += L"&gt;"; break;
+        case L'"': out += L"&quot;"; break;
+        default: out += c; break;
+        }
+    }
+    return out;
+}
+
+// 以隱藏視窗執行 schtasks.exe，等待結束並回傳是否成功 (結束代碼 0)
+bool runSchtasks(const std::wstring& args) {
+    wchar_t sysDir[MAX_PATH] = {};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(sysDir) + L"\\schtasks.exe\" " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    DWORD exitCode = 1;
+    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exitCode == 0;
+}
+} // anonymous namespace
+#endif
+
+bool PlatformLifecycleAdapter::setDailyLaunchTaskEnabled(bool enable) {
+#ifdef _WIN32
+    if (!enable) {
+        runSchtasks(L"/Delete /F /TN \"" + std::wstring(kDailyTaskName) + L"\"");
+        return true;   // 本來就不存在也算完成
+    }
+    wchar_t exePath[MAX_PATH];
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    std::wstring exe(exePath);
+    std::wstring dir = exe.substr(0, exe.find_last_of(L"\\/"));
+
+    // 以 XML 建立：schtasks 指令列預設「使用電池時不啟動」且 72 小時後強制結束，筆電受試者會失效
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo><Description>EFD 研究期間每日 21:00 確認背景偵測與後測問卷提醒</Description></RegistrationInfo>\r\n"
+        L"  <Triggers><CalendarTrigger><StartBoundary>2026-01-01T21:00:00</StartBoundary>"
+        L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>\r\n"
+        L"  <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>" + xmlEscape(exe) + L"</Command><Arguments>--background</Arguments>"
+        L"<WorkingDirectory>" + xmlEscape(dir) + L"</WorkingDirectory></Exec></Actions>\r\n"
+        L"</Task>\r\n";
+
+    wchar_t tempDir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempDir);
+    std::wstring xmlPath = std::wstring(tempDir) + L"efd_daily_task.xml";
+    HANDLE h = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const wchar_t bom = 0xFEFF;   // UTF-16 LE
+    WriteFile(h, &bom, sizeof(bom), &written, nullptr);
+    WriteFile(h, xml.data(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(h);
+
+    bool ok = runSchtasks(L"/Create /F /TN \"" + std::wstring(kDailyTaskName) + L"\" /XML \"" + xmlPath + L"\"");
+    DeleteFileW(xmlPath.c_str());
+    return ok;
+#else
+    (void)enable;
+    return false;
+#endif
+}
+
+bool PlatformLifecycleAdapter::applyDefaultAutoStartOnce() {
+#ifdef _WIN32
+    HKEY hKey;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kEfdRegKey, 0, nullptr, 0, KEY_READ | KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD applied = 0;
+    DWORD size = sizeof(applied);
+    bool already = RegQueryValueExW(hKey, kAutoStartDefaultValue, nullptr, nullptr,
+                                    reinterpret_cast<BYTE*>(&applied), &size) == ERROR_SUCCESS && applied != 0;
+    bool changed = false;
+    if (!already) {
+        changed = isAutoStartEnabled() ? false : setAutoStartEnabled(true);
+        applied = 1;
+        RegSetValueExW(hKey, kAutoStartDefaultValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&applied), sizeof(applied));
+    }
+    RegCloseKey(hKey);
+    return changed;
+#else
+    return false;
+#endif
+}
+
 std::string PlatformLifecycleAdapter::getStatusSummary() const {
     std::ostringstream oss;
     oss << "[" << getPlatformName() << "] State: ";

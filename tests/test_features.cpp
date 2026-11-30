@@ -2165,6 +2165,35 @@ void testGazeAndNonClosureFatigue() {
               << " 次/分；疲勞 " << tired.speed << " 眼寬/秒；不閉眼 " << firstAlertSec << " 秒提醒)\n";
 }
 
+// 會實際建立 / 刪除 Windows 工作排程，只在設定環境變數 EFD_TEST_SCHTASKS=1 時執行
+void testDailyLaunchTaskOptIn() {
+#ifdef _WIN32
+    if (!std::getenv("EFD_TEST_SCHTASKS")) return;
+    std::cout << "[TEST] 41. Windows 每日 21:00 工作排程 (使用電池也執行、不限執行時間)...";
+    efd::PlatformLifecycleAdapter adapter(efd::PlatformType::Windows);
+    const bool created = adapter.setDailyLaunchTaskEnabled(true);
+    assert(created);
+    (void)created;
+    std::string xml;
+    if (FILE* pipe = _popen("schtasks /Query /TN EFD_DailyLaunch /XML ONE 2>nul", "r")) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), pipe)) xml += buf;
+        _pclose(pipe);
+    }
+    assert(xml.find("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>") != std::string::npos);
+    assert(xml.find("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>") != std::string::npos);
+    assert(xml.find("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") != std::string::npos);
+    assert(xml.find("<StartWhenAvailable>true</StartWhenAvailable>") != std::string::npos);
+    assert(xml.find("<Arguments>--background</Arguments>") != std::string::npos);
+    assert(xml.find("efd_tests.exe") != std::string::npos);
+    adapter.setDailyLaunchTaskEnabled(false);
+    const int queryAfterDelete = std::system("schtasks /Query /TN EFD_DailyLaunch >nul 2>&1");
+    assert(queryAfterDelete != 0);
+    (void)queryAfterDelete;
+    std::cout << " [PASS]\n";
+#endif
+}
+
 int main() {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -2222,6 +2251,7 @@ int main() {
     testAbsenceProbing();
     testGazeAndNonClosureFatigue();
     testPostTestGateTimingAndReminders();
+    testDailyLaunchTaskOptIn();
 
     std::cout << "\n[ALL TESTS PASSED] 全部 40 項測試順利通過！\n";
     return 0;

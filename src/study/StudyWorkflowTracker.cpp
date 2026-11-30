@@ -145,6 +145,7 @@ void StudyWorkflowTracker::resetInMemoryUnlocked() {
     m_sensitivityLevel = 1;
     m_studyGroup.clear();
     m_lastPostTestReminderSec = 0;
+    m_completionUploaded = false;
 }
 
 bool StudyWorkflowTracker::initialize() {
@@ -215,6 +216,17 @@ void StudyWorkflowTracker::markPostTestReminded() {
 int64_t StudyWorkflowTracker::getLastPostTestReminderSec() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_lastPostTestReminderSec;
+}
+
+bool StudyWorkflowTracker::isCompletionUploaded() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_completionUploaded;
+}
+
+void StudyWorkflowTracker::setCompletionUploaded(bool uploaded) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_completionUploaded = uploaded;
+    saveConfigUnlocked();
 }
 
 int StudyWorkflowTracker::getCurrentDay() const {
@@ -422,6 +434,7 @@ void StudyWorkflowTracker::resetStudy(const std::string& newUuid) {
     m_unlockToken.clear();
     m_lastSyncedDate = 0;
     m_lastPostTestReminderSec = 0;
+    m_completionUploaded = false;
     saveConfigUnlocked();
 }
 
@@ -445,7 +458,8 @@ void StudyWorkflowTracker::saveConfigUnlocked() {
         << "  \"lastSyncedDate\": " << m_lastSyncedDate << ",\n"
         << "  \"sensitivityLevel\": " << m_sensitivityLevel << ",\n"
         << "  \"studyGroup\": \"" << m_studyGroup << "\",\n"
-        << "  \"lastPostTestReminder\": " << m_lastPostTestReminderSec << "\n"
+        << "  \"lastPostTestReminder\": " << m_lastPostTestReminderSec << ",\n"
+        << "  \"completionUploaded\": " << (m_completionUploaded ? "true" : "false") << "\n"
         << "}\n";
 }
 
@@ -494,6 +508,7 @@ void StudyWorkflowTracker::loadConfigUnlocked() {
             else if (key == "sensitivityLevel") m_sensitivityLevel = std::clamp(std::stoi(val), 0, 2);
             else if (key == "studyGroup") m_studyGroup = (val == "A" || val == "B") ? val : std::string();
             else if (key == "lastPostTestReminder") m_lastPostTestReminderSec = std::stoll(val);
+            else if (key == "completionUploaded") m_completionUploaded = (val == "true" || val == "1");
         } catch (const std::exception&) {
             std::cerr << "[StudyWorkflowTracker] 設定欄位損毀，已略過: " << key << "\n";
         }

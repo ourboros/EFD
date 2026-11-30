@@ -50,6 +50,10 @@ public:
     void markPostTestReminded();
     int64_t getLastPostTestReminderSec() const;
 
+    // 填寫後測問卷後的「完成」狀態是否已上傳成功 (失敗時下次開啟或稍後重試)
+    bool isCompletionUploaded() const;
+    void setCompletionUploaded(bool uploaded);
+
     // 觸發第 14 天施測結束門禁鎖定 (資產 5.png)
     void triggerPostStudyLock();
 
@@ -113,6 +117,7 @@ private:
     int m_sensitivityLevel = 1;
     std::string m_studyGroup;
     int64_t m_lastPostTestReminderSec = 0;
+    bool m_completionUploaded = false;
     Clock m_clock;
     mutable std::mutex m_mutex;
 

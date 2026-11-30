@@ -1,4 +1,5 @@
 #include <iostream>
+#include <cstdlib>
 #include "NativeWelcomeWindow.hpp"
 
 #ifdef _WIN32
@@ -37,11 +38,22 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // 背景啟動參數 (開機自動啟動、每日 21:00 工作排程) 需在單一實例檢查前判斷
+    bool backgroundLaunch = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--background" || arg == "-b" || arg == "--autostart" || arg == "--silent") backgroundLaunch = true;
+    }
+
     // 2. 單一實例互斥鎖檢查 (Single Instance Mutex)：若背景已有程序在執行，僅喚醒介面並退出，杜絕重複開啟多個程序與搶佔攝影機
     HANDLE hSingleMutex = CreateMutexW(NULL, TRUE, L"Local\\EFD_FatigueMonitor_SingleInstance_Mutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existingHwnd = FindWindowW(L"EFD_FullNativeWindow", NULL);
-        if (existingHwnd) {
+        if (existingHwnd && backgroundLaunch) {
+            // 每日 21:00 工作排程叫起的第二個程序：EFD 已在執行，只請它檢查後測門禁，不彈出主視窗
+            UINT msgPing = RegisterWindowMessageW(L"WM_EFD_BACKGROUND_PING_MSG");
+            PostMessageW(existingHwnd, msgPing, 0, 0);
+        } else if (existingHwnd) {
             UINT msgShowUI = RegisterWindowMessageW(L"WM_EFD_SHOW_UI_MSG");
             PostMessageW(existingHwnd, msgShowUI, 0, 0);
             ShowWindow(existingHwnd, SW_RESTORE);
@@ -59,6 +71,7 @@ int main(int argc, char* argv[]) {
     int winHeight = 640;
     bool isMobileMode = false;
     bool isBackgroundMode = false;
+    efd::DebugStudyOptions debugOptions;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -71,6 +84,12 @@ int main(int argc, char* argv[]) {
             winHeight = 1024;
         } else if (arg == "--background" || arg == "-b" || arg == "--autostart" || arg == "--silent") {
             isBackgroundMode = true;
+        } else if (arg == "--debug-study-day" && i + 1 < argc) {
+            // 測試後測門禁：跳到第 N 天 (15 = 已過第 14 天)；啟用時不上傳研究試算表、不建立開機啟動與排程
+            debugOptions.studyDay = std::atoi(argv[++i]);
+        } else if (arg == "--debug-mark-synced") {
+            // 測試後測門禁：模擬當晚 21:00 上傳成功
+            debugOptions.markSyncedToday = true;
         }
     }
 
@@ -91,7 +110,7 @@ int main(int argc, char* argv[]) {
         "====================================================\n";
     std::cout << banner << std::flush;
 #ifdef _WIN32
-    efd::NativeWelcomeWindow window(winWidth, winHeight, isBackgroundMode);
+    efd::NativeWelcomeWindow window(winWidth, winHeight, isBackgroundMode, debugOptions);
     int exitCode = window.run();
     if (hSingleMutex) {
         ReleaseMutex(hSingleMutex);

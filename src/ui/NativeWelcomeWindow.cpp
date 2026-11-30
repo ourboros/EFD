@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <vector>
 #include <string>
+#include <thread>
+#include <ctime>
 
 #ifdef _WIN32
 #pragma comment(lib, "gdiplus.lib")
@@ -149,9 +151,34 @@ static void drawRoundedButton(Gdiplus::Graphics& g, int x, int y, int w, int h, 
 static const UINT WM_EFD_SHOW_UI = RegisterWindowMessageW(L"WM_EFD_SHOW_UI_MSG");
 // 提醒出現 (引擎執行緒) -> UI 執行緒詢問眼睛疲勞程度；lParam = 提醒時間 (epoch 毫秒)
 static const UINT WM_EFD_EYE_FATIGUE = RegisterWindowMessageW(L"WM_EFD_EYE_FATIGUE_MSG");
+// 工作排程 (--background) 在 EFD 已執行時啟動的第二個程序：只請既有程式檢查後測門禁，不彈出主視窗
+static const UINT WM_EFD_BACKGROUND_PING = RegisterWindowMessageW(L"WM_EFD_BACKGROUND_PING_MSG");
+// 後測完成狀態上傳結果 (wParam = 1 成功)
+static const UINT WM_EFD_COMPLETION_SYNCED = RegisterWindowMessageW(L"WM_EFD_COMPLETION_SYNCED_MSG");
 
-NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBackground)
+static int todayDateInt() {
+    std::time_t t = std::time(nullptr);
+    std::tm tmv{};
+    localtime_s(&tmv, &t);
+    return (tmv.tm_year + 1900) * 10000 + (tmv.tm_mon + 1) * 100 + tmv.tm_mday;
+}
+
+NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBackground, const DebugStudyOptions& debug)
     : m_width(width), m_height(height), m_startInBackground(startInBackground), m_engine(PlatformType::Windows) {
+
+    if (debug.enabled()) {
+        // 測試模式：不寫入研究試算表、不建立開機啟動與排程，避免測試資料混入受試者資料
+        m_debugStudyOptions = true;
+        m_engine.getSyncWorker().setUploader([](const std::string&, const std::string& body, std::string& resp) {
+            std::cout << "[debug] 不上傳研究試算表 (" << body.size() << " 字元)，視同成功\n";
+            resp = "{\"status\":\"success\"}";
+            return true;
+        });
+        if (debug.studyDay > 0) m_engine.getStudyTracker().setTimeWarpDay(debug.studyDay);
+        if (debug.markSyncedToday) m_engine.getStudyTracker().setLastSyncedDate(todayDateInt());
+        std::cout << "[debug] 研究天數 " << m_engine.getStudyTracker().getCurrentDay() << "，狀態 "
+                  << StudyWorkflowTracker::statusLabel(m_engine.getStudyTracker().getStatus()) << "\n";
+    }
     
     // 初始化 GDI+
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -197,9 +224,10 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
             this->setStage(UIStage::CalibrationInstruction);
             break;
         case TrayMenuAction::EndStudyGate:
-            this->showMainWindow();
-            this->m_engine.getStudyTracker().triggerPostStudyLock();
-            this->setStage(UIStage::StudyCompletedGate);
+            if (!this->m_studyCompleted) {
+                this->m_engine.getStudyTracker().triggerPostStudyLock();
+            }
+            this->showMainWindow();   // 已完成時顯示完成頁，否則顯示問卷頁
             break;
         case TrayMenuAction::ExitApp:
             if (this->m_hwnd) PostMessage(this->m_hwnd, WM_DESTROY, 0, 0);
@@ -389,11 +417,17 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
     bool hasTested = m_engine.getStudyTracker().isInitialSetupCompleted() ||
                      (m_engine.getDatabaseService().getRecordCount() > 0);
 
-    if (m_engine.getStudyTracker().getStatus() == StudyStatus::LockedForPostTest) {
-        // 第 14 天實驗期滿門禁：強制解除背景隱藏，直接開啟後測問卷門禁畫面
+    m_studyCompleted = m_engine.getStudyTracker().getStatus() == StudyStatus::CompletedUnlocked;
+    if (m_studyCompleted) {
+        // 已填寫後測問卷：研究結束，不再偵測 (背景啟動時於 run() 清除開機啟動與排程後直接結束)
+        m_currentStage = UIStage::QuestionnaireSubmitted;
+        std::cout << "[研究完成] 已填寫後測問卷，不啟動偵測\n";
+    } else if (m_engine.getStudyTracker().isPostTestPending()) {
+        // 第 14 天 21:00 上傳後 (或第 15 天起) 的後測門禁：強制解除背景隱藏，直接開啟後測問卷畫面
         m_startInBackground = false;
         m_currentStage = UIStage::StudyCompletedGate;
-        std::cout << "[實驗週期完成] 偵測到已達第 14 天實驗期滿，自動進入後測問卷門禁介面 (資產 5.png)\n";
+        m_engine.getStudyTracker().markPostTestReminded();
+        std::cout << "[實驗週期完成] 後測問卷待填寫，自動進入後測問卷門禁介面 (資產 5.png)\n";
     } else if (m_startInBackground) {
         if (hasTested) {
             // 開機背景啟動模式且已測試過：在背景運行 (常駐托盤不彈窗)，自動連線攝影機開始即時記錄眼動數據與疲勞監控
@@ -425,8 +459,11 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
     // 提醒後的冷卻、快篩非採樣時段關閉相機以省電
     m_engine.setCameraPowerSaving(true);
 
-    // 無條件立即啟動核心引擎，確保背景追蹤與離座判定立刻生效
-    m_engine.start();
+    // 立即啟動核心引擎，確保背景追蹤與離座判定立刻生效 (問卷待填寫期間照常偵測與提醒；填寫後不再啟動)
+    if (!m_studyCompleted) {
+        m_engine.start();
+        if (hasTested) ensureStudyBackgroundLaunch();
+    }
 
     // 舊版可能存下眼睛開合未被量到的校準 (閉眼門檻低於全閉眼的 EAR)，引擎不會沿用；
     // 系統匣建立後跳出提醒 (見 run())，監控畫面狀態列也會持續提示
@@ -446,8 +483,10 @@ NativeWelcomeWindow::~NativeWelcomeWindow() {
 }
 
 void NativeWelcomeWindow::showMainWindow() {
-    if (m_engine.getStudyTracker().getStatus() == StudyStatus::LockedForPostTest &&
-        m_currentStage != UIStage::QuestionnaireSubmitted) {
+    if (m_studyCompleted) {
+        setStage(UIStage::QuestionnaireSubmitted);
+    } else if (m_engine.getStudyTracker().isPostTestPending() &&
+               m_currentStage != UIStage::QuestionnaireSubmitted) {
         setStage(UIStage::StudyCompletedGate);
     }
     if (m_hwnd) {
@@ -545,7 +584,10 @@ void NativeWelcomeWindow::handleMouseClick(int x, int y) {
         if (PtInRect(&m_skipCalibBtnRect, pt)) {
             // 略過：以已收集的樣本嘗試校準，不足時保留原基準
             m_lastCalibrationOk = m_engine.finishCalibration();
-            if (m_lastCalibrationOk) m_recalibrationNoticePending = false;
+            if (m_lastCalibrationOk) {
+                m_recalibrationNoticePending = false;
+                ensureStudyBackgroundLaunch();
+            }
             m_engine.getStudyTracker().setInitialSetupCompleted(true);
             setStage(UIStage::CalibrationResult);
         }
@@ -596,23 +638,20 @@ void NativeWelcomeWindow::handleMouseClick(int x, int y) {
             ShellExecuteW(NULL, L"open", L"https://forms.gle/y5f1jTnrrtsxz65G9", NULL, NULL, SW_SHOWNORMAL);
             // 先產生解鎖憑證再上傳，確保試算表與完成頁顯示的是同一組憑證
             m_engine.getStudyTracker().submitQuestionnaire("Study_Post_Survey_Completed");
-            m_engine.getSyncWorker().triggerSync(
-                m_engine.getStudyTracker().getSubjectUuid(),
-                m_engine.getStudyTracker().getCurrentDay(),
-                "Study_Post_Survey_Completed",
-                nullptr,
-                StudyWorkflowTracker::statusLabel(m_engine.getStudyTracker().getStatus()),
-                m_engine.getStudyTracker().getUnlockToken()
-            );
+            m_engine.getStudyTracker().setCompletionUploaded(false);
+            m_studyCompleted = true;
+            // 研究結束：停止偵測、移除開機啟動與每日排程 (上傳由獨立的同步執行緒進行，不受影響)
+            finishStudyMonitoring();
+            uploadCompletionIfPending();
             setStage(UIStage::QuestionnaireSubmitted);
         } else if (PtInRect(&m_returnDashboardBtnRect, pt)) {
+            // 稍後填寫：依提醒間隔 (2 小時，跨日立即) 再跳出
             setStage(UIStage::MainDashboard);
         }
     } else if (m_currentStage == UIStage::QuestionnaireSubmitted) {
+        // 完成頁只有「完成並退出」(研究已結束，不再回到監控中心)
         if (PtInRect(&m_exitAppBtnRect, pt)) {
             PostMessage(m_hwnd, WM_DESTROY, 0, 0);
-        } else if (PtInRect(&m_returnDashboardBtnRect, pt)) {
-            setStage(UIStage::MainDashboard);
         }
     }
 }
@@ -688,7 +727,10 @@ void NativeWelcomeWindow::onTimerTick() {
                           << m_calibratedUserBiasY << ")\n";
             }
             m_lastCalibrationOk = m_engine.finishCalibration();
-            if (m_lastCalibrationOk) m_recalibrationNoticePending = false;
+            if (m_lastCalibrationOk) {
+                m_recalibrationNoticePending = false;
+                ensureStudyBackgroundLaunch();
+            }
             setStage(UIStage::CalibrationResult);
         }
 
@@ -709,19 +751,91 @@ void NativeWelcomeWindow::onTimerTick() {
             }
         }
 
-        // 檢查運行過程中是否到達第 14 天 (跨日進入第 14 天)
-        if (m_engine.getStudyTracker().getStatus() == StudyStatus::LockedForPostTest &&
-            m_currentStage != UIStage::StudyCompletedGate &&
-            m_currentStage != UIStage::QuestionnaireSubmitted) {
-            showMainWindow();
-            setStage(UIStage::StudyCompletedGate);
-            m_trayManager.showBalloonNotification(
-                L"EFD 14天科研施測期滿",
-                L"恭喜完成 14 天科研監控！請開啟視窗填寫後測問卷以完成實驗解鎖。",
-                FatigueLevel::Relaxed
-            );
-        }
+        // 後測門禁：第 14 天 21:00 上傳成功後或第 15 天起，問卷填寫前持續提醒
+        checkPostTestGate();
+        uploadCompletionIfPending();
     }
+}
+
+void NativeWelcomeWindow::checkPostTestGate() {
+    if (m_studyCompleted) return;
+    auto& tracker = m_engine.getStudyTracker();
+    if (!tracker.isPostTestPending()) return;
+    switch (m_currentStage) {
+    case UIStage::CalibrationInstruction:
+    case UIStage::CountdownWait:
+    case UIStage::ActiveCalibration:
+    case UIStage::CalibrationResult:
+        return;   // 校準流程進行中不打斷
+    default:
+        break;
+    }
+    // 問卷頁已在畫面上就不重複打擾；被藏到系統匣 (按 X) 或停在其他頁時，依提醒間隔重新跳出
+    const bool visible = m_hwnd && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd);
+    if (m_currentStage == UIStage::StudyCompletedGate && visible) return;
+    if (!tracker.shouldRemindPostTest(kPostTestRemindIntervalSec)) return;
+
+    showMainWindow();
+    setStage(UIStage::StudyCompletedGate);
+    tracker.markPostTestReminded();
+    m_trayManager.showBalloonNotification(
+        L"EFD 14 天施測已完成，請填寫後測問卷",
+        L"感謝你的參與！還差最後一步：請在 EFD 視窗中點「前往填寫後測問卷」。",
+        FatigueLevel::Relaxed
+    );
+    std::cout << "[後測門禁] 已重新顯示後測問卷畫面\n";
+}
+
+void NativeWelcomeWindow::ensureStudyBackgroundLaunch() {
+    if (m_studyCompleted || m_debugStudyOptions) return;
+    auto& lifecycle = m_engine.getLifecycleAdapter();
+    if (lifecycle.applyDefaultAutoStartOnce()) {
+        std::cout << "[開機自動啟動] 研究期間預設開啟開機自動啟動 (可在設定頁關閉)\n";
+    }
+    // schtasks 需數百毫秒，在背景執行緒建立，不阻塞介面；以獨立物件執行，不依賴視窗生命週期
+    std::thread([]() {
+        PlatformLifecycleAdapter adapter(PlatformType::Windows);
+        bool ok = adapter.setDailyLaunchTaskEnabled(true);
+        std::cout << (ok ? "[工作排程] 已建立每日 21:00 背景啟動 EFD\n" : "[工作排程] 建立每日啟動排程失敗\n");
+    }).detach();
+}
+
+void NativeWelcomeWindow::finishStudyMonitoring() {
+    m_engine.stop();
+    m_floatingIndicator.hide();
+    if (!m_debugStudyOptions) {
+        m_engine.getLifecycleAdapter().setAutoStartEnabled(false);
+        std::thread([]() {
+            PlatformLifecycleAdapter adapter(PlatformType::Windows);
+            adapter.setDailyLaunchTaskEnabled(false);
+        }).detach();
+    }
+    std::cout << (m_debugStudyOptions ? "[研究完成] 已停止偵測 (測試模式：不變更開機自動啟動與排程)\n"
+                                      : "[研究完成] 已停止偵測，並移除開機自動啟動與每日排程\n");
+}
+
+void NativeWelcomeWindow::uploadCompletionIfPending() {
+    auto& tracker = m_engine.getStudyTracker();
+    if (!m_studyCompleted || tracker.isCompletionUploaded()) return;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // 失敗後 10 分鐘再試 (每 30 秒的檢查只在到期時送出)
+    if (m_lastCompletionUploadTryMs != 0 && nowMs - m_lastCompletionUploadTryMs < 10 * 60 * 1000) return;
+    if (m_engine.getSyncWorker().isSyncing()) return;
+    m_lastCompletionUploadTryMs = nowMs;
+    HWND hwnd = m_hwnd;
+    m_engine.getDatabaseService().flush();
+    m_engine.getSyncWorker().triggerSync(
+        tracker.getSubjectUuid(),
+        tracker.getCurrentDay(),
+        "Study_Post_Survey_Completed",
+        [this, hwnd](const SyncResult& result) {
+            if (result.success) m_engine.getStudyTracker().setCompletionUploaded(true);
+            if (hwnd) PostMessage(hwnd, WM_EFD_COMPLETION_SYNCED, result.success ? 1 : 0, 0);
+        },
+        StudyWorkflowTracker::statusLabel(tracker.getStatus()),
+        tracker.getUnlockToken()
+    );
 }
 
 LRESULT CALLBACK NativeWelcomeWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -735,7 +849,7 @@ LRESULT CALLBACK NativeWelcomeWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam
     }
 
     if (!pThis) {
-        return DefWindowProc(hwnd, msg, wParam, lParam);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     if (msg == WM_EFD_EYE_FATIGUE) {
@@ -745,13 +859,29 @@ LRESULT CALLBACK NativeWelcomeWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam
 
     if (msg == WM_EFD_SHOW_UI) {
         pThis->showMainWindow();
-        bool hasTested = pThis->m_engine.getStudyTracker().isInitialSetupCompleted() || 
+        // 研究完成或問卷待填寫時，showMainWindow 已切到對應頁面，不可再改成設定頁
+        if (pThis->m_currentStage == UIStage::QuestionnaireSubmitted ||
+            pThis->m_currentStage == UIStage::StudyCompletedGate) {
+            return 0;
+        }
+        bool hasTested = pThis->m_engine.getStudyTracker().isInitialSetupCompleted() ||
                          (pThis->m_engine.getDatabaseService().getRecordCount() > 0);
         if (hasTested) {
             pThis->setStage(UIStage::SettingsPanel);
         } else {
             pThis->setStage(UIStage::Welcome);
         }
+        return 0;
+    }
+
+    if (msg == WM_EFD_BACKGROUND_PING) {
+        // 每日 21:00 工作排程：EFD 已在執行，只檢查後測門禁 (不打擾一般使用)
+        pThis->checkPostTestGate();
+        return 0;
+    }
+
+    if (msg == WM_EFD_COMPLETION_SYNCED) {
+        std::cout << (wParam ? "[研究完成] 完成狀態已上傳\n" : "[研究完成] 完成狀態上傳失敗，10 分鐘後重試\n");
         return 0;
     }
 
@@ -878,7 +1008,7 @@ LRESULT CALLBACK NativeWelcomeWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam
         return 0;
     }
 
-    return DefWindowProc(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void NativeWelcomeWindow::onPaint(HWND hwnd) {
@@ -2347,7 +2477,7 @@ void NativeWelcomeWindow::drawStudyCompletedGate(Gdiplus::Graphics& g, int w, in
     Gdiplus::Font retFont(&fontFamily, 12, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::SolidBrush retBrush(m_isHoveringReturnDashboardBtn ? Gdiplus::Color(255, 247, 227, 175) : Gdiplus::Color(255, 255, 255, 255));
     Gdiplus::RectF retRect(static_cast<float>(retBtnX), static_cast<float>(retBtnY), static_cast<float>(retBtnW), static_cast<float>(retBtnH));
-    g.DrawString(L"返回即時監控中心", -1, &retFont, retRect, &centerFormat, &retBrush);
+    g.DrawString(L"稍後填寫，返回監控中心", -1, &retFont, retRect, &centerFormat, &retBrush);
 }
 
 // -----------------------------------------------------------------------------
@@ -2415,19 +2545,8 @@ void NativeWelcomeWindow::drawQuestionnaireSubmitted(Gdiplus::Graphics& g, int w
     Gdiplus::RectF btnTextRect(static_cast<float>(btnX), static_cast<float>(btnY), static_cast<float>(btnW), static_cast<float>(btnH));
     g.DrawString(L"完成並退出系統", -1, &btnFont, btnTextRect, &centerFormat, &btnTextBrush);
 
-    // 次要按鈕：返回監控中心 (粗體, 20px 圓角邊框)
-    int retBtnH = 32;
-    int retBtnW = 160;
-    int retBtnX = (w - retBtnW) / 2;
-    int retBtnY = btnY + btnH + 10;
-    m_returnDashboardBtnRect = { retBtnX, retBtnY, retBtnX + retBtnW, retBtnY + retBtnH };
-
-    Gdiplus::SolidBrush retBg(m_isHoveringReturnDashboardBtn ? Gdiplus::Color(180, 24, 140, 108) : Gdiplus::Color(100, 20, 120, 90));
-    drawRoundedButton(g, retBtnX, retBtnY, retBtnW, retBtnH, 20, &retBg);
-    Gdiplus::Font retFont(&fontFamily, 12, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush retBrush(m_isHoveringReturnDashboardBtn ? Gdiplus::Color(255, 247, 227, 175) : Gdiplus::Color(255, 255, 255, 255));
-    Gdiplus::RectF retRect(static_cast<float>(retBtnX), static_cast<float>(retBtnY), static_cast<float>(retBtnW), static_cast<float>(retBtnH));
-    g.DrawString(L"返回即時監控中心", -1, &retFont, retRect, &centerFormat, &retBrush);
+    // 研究已結束 (已停止偵測)，不提供返回監控中心
+    m_returnDashboardBtnRect = { 0, 0, 0, 0 };
 }
 
 int NativeWelcomeWindow::run() {
@@ -2447,6 +2566,20 @@ int NativeWelcomeWindow::run() {
     wc.style = CS_HREDRAW | CS_VREDRAW;
 
     RegisterClassExW(&wc);
+
+    if (m_studyCompleted && m_startInBackground) {
+        // 研究已完成卻被開機啟動或舊排程叫起：清除殘留設定，補傳完成狀態後安靜結束
+        if (!m_debugStudyOptions) {
+            m_engine.getLifecycleAdapter().setAutoStartEnabled(false);
+            m_engine.getLifecycleAdapter().setDailyLaunchTaskEnabled(false);
+        }
+        uploadCompletionIfPending();
+        for (int i = 0; i < 600 && m_engine.getSyncWorker().isSyncing(); ++i) {
+            Sleep(100);
+        }
+        std::cout << "[研究完成] 背景啟動：已清除開機啟動與排程，結束程式\n";
+        return 0;
+    }
 
     int screenWidth = GetSystemMetrics(SM_CXSCREEN);
     int screenHeight = GetSystemMetrics(SM_CYSCREEN);

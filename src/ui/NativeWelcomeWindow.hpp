@@ -40,9 +40,17 @@ enum class UIStage : uint8_t {
     QuestionnaireSubmitted  // 階段 9: 後測問卷填寫完成 (資產 6.png: 「填寫成功!感謝您協助施測」)
 };
 
+// 僅供測試：以指令列參數模擬研究天數 (--debug-study-day N、--debug-mark-synced)，啟用時不上傳研究試算表
+struct DebugStudyOptions {
+    int studyDay = 0;               // > 0 時跳到第 N 天 (15 = 已過第 14 天)
+    bool markSyncedToday = false;   // 模擬當晚 21:00 上傳成功
+    bool enabled() const { return studyDay > 0 || markSyncedToday; }
+};
+
 class NativeWelcomeWindow {
 public:
-    explicit NativeWelcomeWindow(int width = 960, int height = 640, bool startInBackground = false);
+    explicit NativeWelcomeWindow(int width = 960, int height = 640, bool startInBackground = false,
+                                 const DebugStudyOptions& debug = {});
     ~NativeWelcomeWindow();
 
     int run();
@@ -58,6 +66,10 @@ private:
     int m_height;
     bool m_startInBackground = false;
     AsyncPipelineEngine m_engine;
+    bool m_studyCompleted = false;        // 已填寫後測問卷：研究結束，不再偵測
+    bool m_debugStudyOptions = false;     // 以 --debug-study-day 等參數測試 (不上傳、不建立排程)
+    int64_t m_lastCompletionUploadTryMs = 0;
+    static constexpr int64_t kPostTestRemindIntervalSec = 2 * 3600;   // 同一天內再次跳出問卷頁的間隔
     UIStage m_currentStage = UIStage::Welcome;
 
     // 即時遙測數據快照 (用於儀表板繪製)
@@ -195,6 +207,15 @@ private:
     void drawSettingsPanel(Gdiplus::Graphics& g, int w, int h);
     void drawStudyCompletedGate(Gdiplus::Graphics& g, int w, int h);
     void drawQuestionnaireSubmitted(Gdiplus::Graphics& g, int w, int h);
+
+    // 後測問卷待填寫：視窗被隱藏或不在問卷頁時，依提醒間隔重新顯示問卷頁並發通知
+    void checkPostTestGate();
+    // 研究期間的背景常駐：開機自動啟動 (只預設一次) 與每日 21:00 工作排程
+    void ensureStudyBackgroundLaunch();
+    // 填寫後測問卷：停止偵測、移除開機自動啟動與每日排程
+    void finishStudyMonitoring();
+    // 完成狀態尚未上傳成功時重試
+    void uploadCompletionIfPending();
 #endif
 };
 

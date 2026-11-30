@@ -68,6 +68,14 @@ public:
     // 開機會找不到程式或彈出主視窗)；回傳是否有改寫
     bool refreshAutoStartPath();
 
+    // 研究期間每天 21:00 由工作排程器以 --background 啟動 EFD (已在執行時只會通知既有程式檢查後測門禁)：
+    // 受試者關掉 EFD 或開機自動啟動失效時，仍會恢復偵測，第 14 天以後也一定會跳出後測問卷。
+    // 以目前執行檔路徑覆寫 (搬移資料夾後自動更新)；回傳是否成功
+    bool setDailyLaunchTaskEnabled(bool enable);
+    // 首次完成校準 (或舊版升級後第一次啟動) 時預設開啟開機自動啟動，只套用一次；
+    // 之後受試者在設定頁關閉會被尊重。回傳是否這次套用了預設值
+    bool applyDefaultAutoStartOnce();
+
     // 格式化當前平台狀態摘要
     std::string getStatusSummary() const;
 
