@@ -1042,6 +1042,17 @@ public class MainActivity extends AppCompatActivity {
         subjText.setTextColor(Color.parseColor("#9925291C"));
         statusCard.addView(subjText);
 
+        // 交叉設計：讓受試者知道「本週沒有提醒」是正常的
+        String weekText = EfdNotificationHudManager.alertWeekText(EfdNativeBridge.getStudyGroup(), day);
+        if (weekText != null) {
+            TextView weekView = new TextView(this);
+            weekView.setText(weekText);
+            weekView.setTextSize(12);
+            weekView.setTypeface(null, android.graphics.Typeface.BOLD);
+            weekView.setTextColor(Color.parseColor(weekText.contains("不提醒") ? "#C98A12" : C_MINT));
+            statusCard.addView(weekView);
+        }
+
         mDashStatusText = new TextView(this);
         mDashStatusText.setText("生理狀態：偵測中…");
         mDashStatusText.setTextSize(15);
@@ -1711,6 +1722,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         mIsResumed = true;
         mPostTestGateDismissed = false;
+        checkMonitoringGapOnce();
         // 服務被系統關閉後，使用者點通知回到 App：Activity 在前景時可重新啟動相機類型前景服務
         // (研究已完成時 startForegroundMonitoringService 不會啟動)
         if (EfdForegroundService.getInstance() == null &&
@@ -1736,6 +1748,34 @@ public class MainActivity extends AppCompatActivity {
         if (mCurrentStage == UIStage.MainDashboard) {
             renderCurrentStage(); // 重新綁定相機預覽
         }
+    }
+
+    /**
+     * 背景偵測中斷超過 6 小時 (廠商系統關閉服務、受試者沒點通知重新開始)：回到 App 時說明並引導背景執行設定，
+     * 每天最多一次。受試者資料中曾連續數天沒有任何紀錄。
+     */
+    private void checkMonitoringGapOnce() {
+        if (EfdForegroundService.getInstance() != null) return;   // 服務仍在執行
+        SharedPreferences prefs = getSharedPreferences("efd_prefs", MODE_PRIVATE);
+        long heartbeat = prefs.getLong(EfdForegroundService.PREF_MONITOR_HEARTBEAT_MS, 0L);
+        if (heartbeat <= 0 || !prefs.getBoolean("has_calibrated", false)) return;
+        if (EfdPostTestManager.isStudyCompleted(this) || EfdForegroundService.isStoppedByUser(this)) return;
+        long gapMs = System.currentTimeMillis() - heartbeat;
+        if (gapMs < 6 * 3600_000L) return;
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        int today = c.get(java.util.Calendar.YEAR) * 10000 + (c.get(java.util.Calendar.MONTH) + 1) * 100 + c.get(java.util.Calendar.DAY_OF_MONTH);
+        if (prefs.getInt("monitoring_gap_notice_date", 0) == today) return;
+        prefs.edit().putInt("monitoring_gap_notice_date", today).apply();
+
+        String tip = brandBackgroundTip();
+        new AlertDialog.Builder(this)
+                .setTitle("背景偵測中斷了約 " + (gapMs / 3600_000L) + " 小時")
+                .setMessage("這段期間 EFD 沒有在背景偵測，也不會有疲勞提醒。通常是手機系統為了省電關閉了 EFD。\n\n"
+                        + (tip != null ? tip + "\n\n" : "請到「設定 → 應用程式 → EFD 疲勞檢測 → 電池」設為「不受限制」。\n\n")
+                        + "現在已重新開始偵測。")
+                .setPositiveButton("App 設定", (d, w) -> openAppDetailsSettings())
+                .setNegativeButton("知道了", null)
+                .show();
     }
 
     @Override

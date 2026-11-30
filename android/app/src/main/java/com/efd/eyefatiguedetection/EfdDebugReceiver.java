@@ -57,6 +57,15 @@ public class EfdDebugReceiver extends BroadcastReceiver {
                 // 模擬 21:00 鬧鐘 (含每日上傳；debug 版不實際上傳、視同成功)
                 new EfdSyncAlarmReceiver().onReceive(context, new Intent(context, EfdSyncAlarmReceiver.class));
                 break;
+            case PREFIX + "FAKE_ALERT": {
+                // 模擬 App 在背景時的真實疲勞提醒 (含 0~10 自評按鈕與 3 分鐘未作答再提醒)
+                long now = System.currentTimeMillis();
+                EfdForegroundService.setPendingEyeFatigueAlert(context, now);
+                new EfdNotificationHudManager(context).triggerSevereFatigueAlert(
+                        "EFD 疲勞提醒", "你的眼睛處於疲勞狀態，請適當休息", now);
+                Log.i(TAG, "[FAKE_ALERT] 已發出測試用疲勞提醒 alertTimeMs=" + now);
+                return;
+            }
             case PREFIX + "RUN_WATCHDOG":
                 // 模擬每 15 分鐘的看門狗
                 new EfdWatchdogReceiver().onReceive(context, new Intent(context, EfdWatchdogReceiver.class));

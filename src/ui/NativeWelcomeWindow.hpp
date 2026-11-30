@@ -44,7 +44,8 @@ enum class UIStage : uint8_t {
 struct DebugStudyOptions {
     int studyDay = 0;               // > 0 時跳到第 N 天 (15 = 已過第 14 天)
     bool markSyncedToday = false;   // 模擬當晚 21:00 上傳成功
-    bool enabled() const { return studyDay > 0 || markSyncedToday; }
+    bool testAlert = false;         // 啟動 5 秒後跳出一次疲勞自評對話框 (測試主視窗隱藏時是否看得到)
+    bool enabled() const { return studyDay > 0 || markSyncedToday || testAlert; }
 };
 
 class NativeWelcomeWindow {
@@ -68,6 +69,7 @@ private:
     AsyncPipelineEngine m_engine;
     bool m_studyCompleted = false;        // 已填寫後測問卷：研究結束，不再偵測
     bool m_debugStudyOptions = false;     // 以 --debug-study-day 等參數測試 (不上傳、不建立排程)
+    bool m_debugTestAlert = false;
     int64_t m_lastCompletionUploadTryMs = 0;
     static constexpr int64_t kPostTestRemindIntervalSec = 2 * 3600;   // 同一天內再次跳出問卷頁的間隔
     UIStage m_currentStage = UIStage::Welcome;

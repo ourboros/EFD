@@ -23,6 +23,22 @@ public class EfdNotificationHudManager {
 
     private final Context mContext;
     private final NotificationManager mNotificationManager;
+    private final android.os.Handler mHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** 疲勞提醒 3 分鐘內沒有作答 (也沒劃掉) 時再提醒一次：受試者實測近半數提醒逾時未被看到。 */
+    private static final long EYE_FATIGUE_REALERT_DELAY_MS = 3 * 60_000L;
+
+    /**
+     * 交叉設計本週是否提醒的說明 (監控中心與常駐通知顯示)；尚未分組或天數未知時回傳 null。
+     * A 組第 1~7 天只記錄、第 8~14 天提醒；B 組相反 (與 C++ StudyWorkflowTracker::alertsEnabledFor 一致)。
+     */
+    @Nullable
+    public static String alertWeekText(@Nullable String group, int day) {
+        if (group == null || group.isEmpty() || day <= 0) return null;
+        boolean alertsOn = "A".equals(group) ? day >= 8 : day < 8;
+        return String.format(java.util.Locale.getDefault(), "第 %d / 14 天・%s 組：%s", day, group,
+                alertsOn ? "本週會提醒" : "本週只記錄，不提醒");
+    }
 
     public EfdNotificationHudManager(@NonNull Context context) {
         this.mContext = context.getApplicationContext();
@@ -56,6 +72,11 @@ public class EfdNotificationHudManager {
     }
 
     public Notification buildForegroundNotification() {
+        return buildForegroundNotification(null);
+    }
+
+    /** weekText：本週是否提醒 (交叉設計)，null 時不顯示。 */
+    public Notification buildForegroundNotification(@Nullable String weekText) {
         Intent launchIntent = new Intent(mContext, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pendingIntent = PendingIntent.getActivity(
@@ -74,9 +95,10 @@ public class EfdNotificationHudManager {
         return new NotificationCompat.Builder(mContext, SERVICE_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setContentTitle("EFD 正在使用前鏡頭偵測眼睛疲勞")
-                .setContentText("影像只在手機上分析、不會上傳；疲勞時才會提醒")
+                .setContentText(weekText != null ? weekText : "影像只在手機上分析、不會上傳；疲勞時才會提醒")
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(
-                        "EFD 正在使用前鏡頭偵測眼睛疲勞。影像只在這支手機上即時分析，不會儲存或上傳；"
+                        (weekText != null ? weekText + "\n" : "")
+                        + "EFD 正在使用前鏡頭偵測眼睛疲勞。影像只在這支手機上即時分析，不會儲存或上傳；"
                         + "每日只上傳疲勞數值統計。疲勞時才會提醒你休息。"))
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setOngoing(true)
@@ -223,6 +245,27 @@ public class EfdNotificationHudManager {
             mNotificationManager.notify(ALERT_NOTIFICATION_ID, alertNotification);
         } catch (SecurityException e) {
             // Android 13+ 未授權通知權限：由 MainActivity 引導使用者開啟
+            return;
+        }
+        if (alertTimeMs > 0) {
+            // 3 分鐘後仍未作答 (待詢問的仍是這次提醒、通知也沒被劃掉) 就再響一次
+            mHandler.postDelayed(() -> {
+                if (EfdForegroundService.peekPendingEyeFatigueAlert(mContext) != alertTimeMs) return;
+                try {
+                    mNotificationManager.notify(ALERT_NOTIFICATION_ID, alertNotification);
+                    android.util.Log.i("EFD_HudManager", "疲勞提醒 3 分鐘未作答，再提醒一次");
+                } catch (SecurityException ignored) {
+                }
+            }, EYE_FATIGUE_REALERT_DELAY_MS);
+        }
+    }
+
+    /** 更新常駐通知 (例如交叉設計換週時顯示本週是否提醒)。 */
+    public void updateForegroundNotification(@Nullable String weekText) {
+        if (mNotificationManager == null) return;
+        try {
+            mNotificationManager.notify(SERVICE_NOTIFICATION_ID, buildForegroundNotification(weekText));
+        } catch (SecurityException ignored) {
         }
     }
 }

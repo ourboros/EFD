@@ -52,6 +52,14 @@ public class EfdForegroundService extends LifecycleService {
                 .putLong(PREF_PENDING_EYE_FATIGUE_ALERT, alertTimeMs).apply();
     }
 
+    /** 目前待詢問的提醒時間 (不清除；0 = 沒有)。 */
+    public static long peekPendingEyeFatigueAlert(android.content.Context context) {
+        return context.getSharedPreferences("efd_prefs", MODE_PRIVATE).getLong(PREF_PENDING_EYE_FATIGUE_ALERT, 0L);
+    }
+
+    /** 偵測服務最近一次運作的時間 (每 30 秒更新)；App 開啟時用來判斷背景偵測是否中斷過久。 */
+    public static final String PREF_MONITOR_HEARTBEAT_MS = "monitor_heartbeat_ms";
+
     /** 取出並清除待詢問的提醒時間。 */
     public static synchronized long takePendingEyeFatigueAlert(android.content.Context context) {
         android.content.SharedPreferences prefs = context.getSharedPreferences("efd_prefs", MODE_PRIVATE);
@@ -80,6 +88,7 @@ public class EfdForegroundService extends LifecycleService {
     private Handler mHandler;
     private Runnable mTelemetryRunnable;
     private long mLastSyncCheckMs = 0L;
+    private String mLastWeekText = null;
 
     // 相機省電：螢幕關閉，或引擎要求關閉 (冷卻、快篩非採樣時段) 時暫停相機
     private EfdScreenStateReceiver mScreenStateReceiver;
@@ -288,6 +297,15 @@ public class EfdForegroundService extends LifecycleService {
                         // 後測問卷待填寫：每天第一次檢查、之後每 4 小時提醒 (照常記錄與提醒，直到填寫完成)
                         EfdPostTestManager.remindIfDue(EfdForegroundService.this,
                                 EfdPostTestManager.REMIND_INTERVAL_SEC, false);
+                        getSharedPreferences("efd_prefs", MODE_PRIVATE).edit()
+                                .putLong(PREF_MONITOR_HEARTBEAT_MS, now).apply();
+                        // 常駐通知顯示本週是否提醒 (交叉設計換週時更新)
+                        String weekText = EfdNotificationHudManager.alertWeekText(
+                                EfdNativeBridge.getStudyGroup(), EfdNativeBridge.getCurrentDay());
+                        if (weekText != null && !weekText.equals(mLastWeekText)) {
+                            mLastWeekText = weekText;
+                            mHudManager.updateForegroundNotification(weekText);
+                        }
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "Telemetry loop error: " + t.getMessage());

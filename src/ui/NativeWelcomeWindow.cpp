@@ -176,6 +176,7 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
         });
         if (debug.studyDay > 0) m_engine.getStudyTracker().setTimeWarpDay(debug.studyDay);
         if (debug.markSyncedToday) m_engine.getStudyTracker().setLastSyncedDate(todayDateInt());
+        m_debugTestAlert = debug.testAlert;
         std::cout << "[debug] 研究天數 " << m_engine.getStudyTracker().getCurrentDay() << "，狀態 "
                   << StudyWorkflowTracker::statusLabel(m_engine.getStudyTracker().getStatus()) << "\n";
     }
@@ -391,14 +392,12 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
             oss << "疲勞指數 " << std::fixed << std::setprecision(1) << score << " - 你的眼睛處於疲勞狀態，請適當休息 (已進入 20 分鐘暫停提醒冷卻保護)";
             this->m_dashboardMessage = oss.str();
             
-            // 發送 Windows 原生氣泡/Toast 警報通知 (純文字無符號表情)
-            if (this->m_soundAlertEnabled) {
-                this->m_trayManager.showBalloonNotification(
-                    L"你的眼睛處於疲勞狀態，請適當休息",
-                    L"系統已記錄疲勞狀態，並進入 20 分鐘暫停提醒冷卻保護，避免重複打擾。",
-                    level
-                );
-            }
+            // 發送 Windows 原生氣泡/Toast 警報通知 (純文字無符號表情)；「疲勞警報提示音」只控制聲音，通知一律發送
+            this->m_trayManager.showBalloonNotification(
+                L"你的眼睛處於疲勞狀態，請適當休息",
+                L"系統已記錄疲勞狀態，並進入 20 分鐘暫停提醒冷卻保護，避免重複打擾。",
+                level
+            );
             // 同時詢問眼睛疲勞程度 (對話框需在 UI 執行緒顯示)
             if (this->m_hwnd) {
                 const int64_t alertTimeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -409,7 +408,8 @@ NativeWelcomeWindow::NativeWelcomeWindow(int width, int height, bool startInBack
     });
 
     // 開機自動啟動的路徑跟著目前執行檔：資料夾搬移或換新版後，登錄檔若仍指向舊位置，開機時不會有任何提示就不啟動
-    if (m_engine.getLifecycleAdapter().refreshAutoStartPath()) {
+    // 測試模式 (--debug-*) 不改寫：開發機若另裝正式版，開機啟動會被改成指向測試版
+    if (!m_debugStudyOptions && m_engine.getLifecycleAdapter().refreshAutoStartPath()) {
         std::cout << "[開機自動啟動] 已將開機啟動路徑更新為目前的 EFD.exe (背景模式)\n";
     }
 
@@ -1350,10 +1350,12 @@ void NativeWelcomeWindow::confirmStudyGroup(const std::string& group) {
     }
 }
 
-// 提醒時的眼睛疲勞自評：一題 0~10，點一下即完成；30 秒未作答視為略過
+// 提醒時的眼睛疲勞自評：一題 0~10，點一下即完成；3 分鐘未作答視為略過
+// EFD 平常藏在系統匣：對話框若依附在隱藏的主視窗，常被其他視窗蓋住或根本看不到
+// (受試者實測 41 次提醒有 27 次 30 秒逾時)，因此改為獨立、置頂、閃爍工作列並發出提示音
 void NativeWelcomeWindow::showEyeFatigueQuestion(int64_t alertTimeMs) {
     constexpr int kSkipId = 200;
-    constexpr int kTimeoutMs = 30000;
+    constexpr int kTimeoutMs = 3 * 60 * 1000;
     TASKDIALOG_BUTTON buttons[12];
     static const wchar_t* labels[11] = {L"0", L"1", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10"};
     for (int i = 0; i <= 10; ++i) buttons[i] = {100 + i, labels[i]};
@@ -1361,17 +1363,25 @@ void NativeWelcomeWindow::showEyeFatigueQuestion(int64_t alertTimeMs) {
 
     TASKDIALOGCONFIG config{};
     config.cbSize = sizeof(config);
-    config.hwndParent = m_hwnd;
-    config.dwFlags = TDF_CALLBACK_TIMER | TDF_POSITION_RELATIVE_TO_WINDOW;
+    const bool mainVisible = m_hwnd && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd);
+    config.hwndParent = mainVisible ? m_hwnd : nullptr;   // 無父視窗時會出現在工作列
+    config.dwFlags = TDF_CALLBACK_TIMER | (mainVisible ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
+    config.lpCallbackData = m_soundAlertEnabled ? 1 : 0;
     config.pszWindowTitle = L"EFD 疲勞提醒";
     config.pszMainInstruction = L"你的眼睛處於疲勞狀態，請適當休息";
     config.pszContent = L"你現在眼睛疲勞的程度？　0 = 完全不累，10 = 非常疲勞";
     config.cButtons = 12;
     config.pButtons = buttons;
     config.nDefaultButton = kSkipId;
-    // 30 秒未作答自動略過
-    config.pfCallback = [](HWND hwnd, UINT notification, WPARAM wParam, LPARAM, LONG_PTR) -> HRESULT {
-        if (notification == TDN_TIMER && wParam >= kTimeoutMs) {
+    // 顯示時置頂並閃爍工作列；3 分鐘未作答自動略過
+    config.pfCallback = [](HWND hwnd, UINT notification, WPARAM wParam, LPARAM, LONG_PTR soundOn) -> HRESULT {
+        if (notification == TDN_CREATED) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+            FLASHWINFO flash{sizeof(FLASHWINFO), hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+            FlashWindowEx(&flash);
+            if (soundOn) MessageBeep(MB_ICONWARNING);
+        } else if (notification == TDN_TIMER && wParam >= kTimeoutMs) {
             SendMessage(hwnd, TDM_CLICK_BUTTON, kSkipId, 0);
         }
         return S_OK;
@@ -1845,6 +1855,18 @@ void NativeWelcomeWindow::drawMainDashboard(Gdiplus::Graphics& g, int w, int h) 
         camStatusStr = "相機狀態: Windows Media Foundation | 30 FPS 串流正常";
     }
     std::wstring wCamStatus = utf8ToWide(camStatusStr);
+    // 交叉設計：讓受試者與研究人員知道「本週沒有提醒」是正常的
+    {
+        const std::string group = m_engine.getStudyTracker().getStudyGroup();
+        const int day = m_latestTelemetry.currentStudyDay;
+        if (!group.empty() && day > 0) {
+            wchar_t weekBuf[96];
+            const bool alertsOn = StudyWorkflowTracker::alertsEnabledFor(group, day);
+            swprintf_s(weekBuf, 96, L"　｜　第 %d / 14 天・%s 組：%s", day, utf8ToWide(group).c_str(),
+                       alertsOn ? L"本週會提醒" : L"本週只記錄，不提醒");
+            wCamStatus += weekBuf;
+        }
+    }
     Gdiplus::Font camStatusFont(&fontFamily, 11, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::SolidBrush camStatusBrush(Gdiplus::Color(255, 247, 227, 175)); // 輔助色: 鵝黃 F7E3AF
     Gdiplus::RectF camStatusRect(0.0f, headerY + 28.0f, static_cast<float>(w), 16.0f);
@@ -2618,6 +2640,16 @@ int NativeWelcomeWindow::run() {
 
     // 啟動 60 FPS 畫面更新計時器
     SetTimer(m_hwnd, 1, 16, NULL);
+
+    if (m_debugTestAlert) {
+        HWND hwnd = m_hwnd;
+        std::thread([hwnd]() {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            PostMessage(hwnd, WM_EFD_EYE_FATIGUE, 0, static_cast<LPARAM>(nowMs));
+        }).detach();
+    }
 
     if (m_startInBackground) {
         ShowWindow(m_hwnd, SW_HIDE);

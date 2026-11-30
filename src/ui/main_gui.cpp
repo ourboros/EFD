@@ -87,6 +87,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--debug-study-day" && i + 1 < argc) {
             // 測試後測門禁：跳到第 N 天 (15 = 已過第 14 天)；啟用時不上傳研究試算表、不建立開機啟動與排程
             debugOptions.studyDay = std::atoi(argv[++i]);
+        } else if (arg == "--debug-test-alert") {
+            // 測試：啟動 5 秒後跳出疲勞自評對話框
+            debugOptions.testAlert = true;
         } else if (arg == "--debug-mark-synced") {
             // 測試後測門禁：模擬當晚 21:00 上傳成功
             debugOptions.markSyncedToday = true;
