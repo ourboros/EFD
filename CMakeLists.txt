@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(EFD 
-    VERSION 2.3.1 
+    VERSION 2.4.0 
     DESCRIPTION "Eye Fatigue Detection Native System"
     LANGUAGES CXX C
 )
