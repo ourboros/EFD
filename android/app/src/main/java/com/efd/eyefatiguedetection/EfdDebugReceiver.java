@@ -57,6 +57,10 @@ public class EfdDebugReceiver extends BroadcastReceiver {
                 // 模擬 21:00 鬧鐘 (含每日上傳；debug 版不實際上傳、視同成功)
                 new EfdSyncAlarmReceiver().onReceive(context, new Intent(context, EfdSyncAlarmReceiver.class));
                 break;
+            case PREFIX + "DUMP_UI":
+                // 讀出目前畫面上的文字 (不截圖：監控中心有相機預覽)
+                MainActivity.debugDumpUiText();
+                return;
             case PREFIX + "FAKE_ALERT": {
                 // 模擬 App 在背景時的真實疲勞提醒 (含 0~10 自評按鈕與 3 分鐘未作答再提醒)
                 long now = System.currentTimeMillis();

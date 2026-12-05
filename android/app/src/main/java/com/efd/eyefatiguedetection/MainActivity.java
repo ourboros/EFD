@@ -321,6 +321,8 @@ public class MainActivity extends AppCompatActivity {
         prefs.edit().putBoolean("asked_background_setup", true).apply();
         String tip = brandBackgroundTip();
         if (tip == null || isActivityDestroyed()) return;
+        // 三星：電池已設為不受限制就沒有其他要設定的項目
+        if (!hasUndetectableBrandBackgroundSetting() && isBackgroundExecutionUnrestricted()) return;
         new AlertDialog.Builder(this)
                 .setTitle("允許 EFD 在背景執行")
                 .setMessage("這支手機的系統會自動關閉背景的 App，研究期間 EFD 需要持續偵測，請再完成一項設定：\n\n"
@@ -1696,6 +1698,31 @@ public class MainActivity extends AppCompatActivity {
 
     /** 各廠牌關閉背景服務的設定位置；只靠電池最佳化即可的廠牌回傳 null。 */
     @Nullable
+    /**
+     * 電池設為「不受限制」(已忽略電池最佳化) 且未被系統列為背景受限 (Android 9+「受限制」)。
+     * 三星的「休眠 / 深度休眠」清單不會套用在不受限制的 App 上。
+     */
+    private boolean isBackgroundExecutionUnrestricted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null || !pm.isIgnoringBatteryOptimizations(getPackageName())) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null && am.isBackgroundRestricted()) return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 廠牌另有 App 無法讀取狀態的背景設定 (自動啟動、完全允許背景行為等) */
+    private static boolean hasUndetectableBrandBackgroundSetting() {
+        String maker = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(java.util.Locale.ROOT);
+        return brandBackgroundTip() != null && !maker.contains("samsung");
+    }
+
     private static String brandBackgroundTip() {
         String maker = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(java.util.Locale.ROOT);
         String brandTip;
@@ -1721,6 +1748,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         mIsResumed = true;
+        if (BuildConfig.DEBUG) sResumedForDebug = new java.lang.ref.WeakReference<>(this);
         mPostTestGateDismissed = false;
         checkMonitoringGapOnce();
         // 服務被系統關閉後，使用者點通知回到 App：Activity 在前景時可重新啟動相機類型前景服務
@@ -1760,14 +1788,28 @@ public class MainActivity extends AppCompatActivity {
         long heartbeat = prefs.getLong(EfdForegroundService.PREF_MONITOR_HEARTBEAT_MS, 0L);
         if (heartbeat <= 0 || !prefs.getBoolean("has_calibrated", false)) return;
         if (EfdPostTestManager.isStudyCompleted(this) || EfdForegroundService.isStoppedByUser(this)) return;
-        long gapMs = System.currentTimeMillis() - heartbeat;
+        long nowMs = System.currentTimeMillis();
+        long gapMs = nowMs - heartbeat;
         if (gapMs < 6 * 3600_000L) return;
+        // 最後一次心跳之後手機重新開機過：中斷是關機造成的 (Android 11 起開機後不能自動開相機，
+        // 要使用者點通知或開啟 App)，與背景執行設定無關，不再要求設定 (onResume 會直接重新開始偵測)
+        long bootTimeMs = nowMs - android.os.SystemClock.elapsedRealtime();
+        if (heartbeat < bootTimeMs) {
+            Log.i("EFD_MainActivity", "偵測中斷原因為手機重新開機，略過背景執行設定提示");
+            return;
+        }
+        String tip = brandBackgroundTip();
+        // 電池已設為「不受限制」且沒有被列為背景受限：一般手機與三星已無其他可設定項目，不再跳出設定說明
+        // (小米、OPPO、vivo、華為另有 App 無法偵測的自動啟動 / 背景行為設定，仍保留說明)
+        if (!hasUndetectableBrandBackgroundSetting() && isBackgroundExecutionUnrestricted()) {
+            Log.i("EFD_MainActivity", "電池已不受限制，略過背景執行設定提示");
+            return;
+        }
         java.util.Calendar c = java.util.Calendar.getInstance();
         int today = c.get(java.util.Calendar.YEAR) * 10000 + (c.get(java.util.Calendar.MONTH) + 1) * 100 + c.get(java.util.Calendar.DAY_OF_MONTH);
         if (prefs.getInt("monitoring_gap_notice_date", 0) == today) return;
         prefs.edit().putInt("monitoring_gap_notice_date", today).apply();
 
-        String tip = brandBackgroundTip();
         new AlertDialog.Builder(this)
                 .setTitle("背景偵測中斷了約 " + (gapMs / 3600_000L) + " 小時")
                 .setMessage("這段期間 EFD 沒有在背景偵測，也不會有疲勞提醒。通常是手機系統為了省電關閉了 EFD。\n\n"
@@ -1787,9 +1829,39 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // 僅 debug 版：目前在前景的畫面 (EfdDebugReceiver 的 DUMP_UI 只讀出文字；監控中心有相機預覽，不可截圖)
+    private static java.lang.ref.WeakReference<MainActivity> sResumedForDebug = new java.lang.ref.WeakReference<>(null);
+
+    static void debugDumpUiText() {
+        if (!BuildConfig.DEBUG) return;
+        MainActivity a = sResumedForDebug.get();
+        if (a == null) {
+            Log.i("EFD_Debug", "[DUMP_UI] 沒有在前景的畫面");
+            return;
+        }
+        a.runOnUiThread(() -> {
+            StringBuilder sb = new StringBuilder("[DUMP_UI] stage=" + a.mCurrentStage);
+            java.util.ArrayDeque<View> queue = new java.util.ArrayDeque<>();
+            queue.add(a.mMainContainer);
+            while (!queue.isEmpty()) {
+                View v = queue.poll();
+                if (v instanceof TextView && v.isShown()) {
+                    CharSequence t = ((TextView) v).getText();
+                    if (t != null && t.length() > 0) sb.append("\n  ").append(t.toString().replace('\n', ' '));
+                }
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = 0; i < g.getChildCount(); i++) queue.add(g.getChildAt(i));
+                }
+            }
+            Log.i("EFD_Debug", sb.toString());
+        });
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
+        sResumedForDebug = new java.lang.ref.WeakReference<>(null);
         mIsResumed = false;
         EfdForegroundService.setAlertListener(null);
         if (mHandler != null && mTelemetryRunnable != null) {
