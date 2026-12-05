@@ -37,6 +37,8 @@ public:
 
     Metrics compute() const;
     void reset();
+    // 人臉中斷：插入一段無效樣本，中斷前後的虹膜位置不會被當成一次眼球移動 (窗口保留)
+    void markGap();
 
 private:
     struct Sample {

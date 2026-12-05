@@ -137,4 +137,10 @@ void GazeTracker::reset() {
     m_totalSeconds = 0.0f;
 }
 
+void GazeTracker::markGap() {
+    if (m_samples.empty() || !m_samples.back().valid) return;   // 已經是無效樣本 (含已標記的中斷)
+    // 長度一個重新取樣桶：保證中斷前後的有效桶之間至少隔一個無效桶
+    addSample(false, 0.0f, 0.0f, 1.0f / kResampleHz);
+}
+
 } // namespace efd

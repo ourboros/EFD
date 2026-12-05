@@ -49,7 +49,8 @@ public:
     // 重置累積統計
     void reset();
 
-    // 重置單幀暫態計數 (當人臉脫離視野時調用，防止殘留閉眼幀污染下次進入)
+    // 重置單幀暫態計數 (當人臉脫離視野時調用，防止殘留閉眼幀污染下次進入)；
+    // 同時標記中斷：窗口保留 (只累計在座時間)，但中斷前後的閉眼不會被接成同一段眨眼或長閉眼
     void resetTemporaryCounters();
 
 private:
@@ -58,6 +59,7 @@ private:
         bool closed = false;        // PERCLOS 閉眼
         bool blinkClosed = false;   // 眨眼判斷用的閉眼
         float durationMs = 0.0f;
+        bool gapBefore = false;     // 這個樣本之前人臉曾中斷
     };
 
     float m_threshold = 0.21f;
@@ -68,6 +70,7 @@ private:
     float m_windowTotalMs = 0.0f;
     float m_windowClosedMs = 0.0f;
 
+    bool  m_gapPending = false;
     bool  m_wasClosed = false;
     float m_currentClosedMs = 0.0f;
     int   m_totalBlinks = 0;

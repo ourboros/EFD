@@ -2165,6 +2165,54 @@ void testGazeAndNonClosureFatigue() {
               << " 次/分；疲勞 " << tired.speed << " 眼寬/秒；不閉眼 " << firstAlertSec << " 秒提醒)\n";
 }
 
+// A71 實測：橫拿手機時每分鐘只抓到 10~40 秒的臉，原本沒臉 3 秒就清空特徵，眨眼率 (需 30 秒)
+// 與眼球移動永遠算不出來，疲勞分數一直是 0。短暫中斷改為只標記，窗口保留 (只累計在座時間)
+void testIntermittentPresenceKeepsFeatures() {
+    std::cout << "[TEST] 42. 抓臉斷斷續續 (在座 1/3) 仍累積眨眼率；中斷前後不接成同一段閉眼或眼球移動...";
+    const float fps = 10.0f;
+    const float dtMs = 100.0f;
+
+    // 1. 每 30 秒只有 10 秒抓得到臉，在座時每 3 秒眨眼一次 (150 ms) -> 在座時間的眨眼率約 20 次/分
+    efd::FeatureExtractor ex(60.0f, 0.20f);
+    efd::EyeMetrics last;
+    float wallMs = 0.0f;
+    float presentMs = 0.0f;
+    for (int i = 0; i < 1200; ++i, wallMs += dtMs) {            // 120 秒
+        const bool present = std::fmod(wallMs, 30000.0f) < 10000.0f;
+        if (!present) {
+            ex.resetTemporaryCounters();                         // 與引擎相同：沒臉時只標記中斷
+            continue;
+        }
+        presentMs += dtMs;
+        const bool blinking = std::fmod(presentMs, 3000.0f) < 150.0f;
+        const float ear = blinking ? 0.10f : 0.30f;
+        last = ex.processEar(ear, ear, fps);
+    }
+    assert(ex.getWindowDurationSeconds() >= efd::FeatureExtractor::kMinBlinkRateWindowSec);
+    assert(last.blinkRatePerMin > 15.0f && last.blinkRatePerMin < 25.0f);
+
+    // 2. 中斷前閉眼 0.5 秒、中斷後又閉眼 0.5 秒：不可接成一次 1 秒的長閉眼
+    efd::FeatureExtractor ex2(60.0f, 0.20f);
+    for (int i = 0; i < 300; ++i) ex2.processEar(0.30f, 0.30f, fps);   // 30 秒睜眼 (窗口就緒)
+    for (int i = 0; i < 5; ++i) ex2.processEar(0.10f, 0.10f, fps);
+    ex2.resetTemporaryCounters();
+    efd::EyeMetrics m2;
+    for (int i = 0; i < 5; ++i) m2 = ex2.processEar(0.10f, 0.10f, fps);
+    for (int i = 0; i < 20; ++i) m2 = ex2.processEar(0.30f, 0.30f, fps);
+    assert(m2.longClosuresPerMin == 0.0f);
+
+    // 3. 眼球移動：中斷前看左邊、中斷後看右邊，不可算成一次視線轉移
+    efd::GazeTracker gaze;
+    for (int i = 0; i < 350; ++i) gaze.addSample(true, 0.0f, 0.0f, 0.1f);
+    gaze.markGap();
+    for (int i = 0; i < 350; ++i) gaze.addSample(true, 0.5f, 0.0f, 0.1f);
+    const efd::GazeTracker::Metrics gm = gaze.compute();
+    assert(gm.ready);
+    assert(gm.shiftsPerMin == 0.0f);
+
+    std::cout << " [PASS] (斷續在座眨眼率 " << std::fixed << std::setprecision(1) << last.blinkRatePerMin << " 次/分)\n";
+}
+
 // 會實際建立 / 刪除 Windows 工作排程，只在設定環境變數 EFD_TEST_SCHTASKS=1 時執行
 void testDailyLaunchTaskOptIn() {
 #ifdef _WIN32
@@ -2251,8 +2299,9 @@ int main() {
     testAbsenceProbing();
     testGazeAndNonClosureFatigue();
     testPostTestGateTimingAndReminders();
+    testIntermittentPresenceKeepsFeatures();
     testDailyLaunchTaskOptIn();
 
-    std::cout << "\n[ALL TESTS PASSED] 全部 40 項測試順利通過！\n";
+    std::cout << "\n[ALL TESTS PASSED] 全部 41 項測試順利通過！\n";
     return 0;
 }

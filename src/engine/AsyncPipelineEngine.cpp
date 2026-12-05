@@ -21,7 +21,10 @@ constexpr float kComplexityToleranceOfRange = 0.15f;
 // 連續 10 秒沒偵測到臉時每 500 ms 才偵測一次 (與 Android 相同)：A71 實測無臉時全速偵測佔一顆核心約 98%
 constexpr int64_t kNoFaceSlowdownAfterMs = 10000;
 constexpr int64_t kNoFaceDetectIntervalMs = 500;
-constexpr float kAbsentHistoryResetSec = 3.0f;  // 離開超過 3 秒清空特徵歷史
+// 沒偵測到臉超過 60 秒才清空特徵歷史 (與離座探測相同)。原本 3 秒：手機實測抓臉常斷斷續續
+// (A71 橫拿每分鐘只抓到 10~40 秒)，眨眼率需 30 秒、複雜度與眼球移動需連續窗口，
+// 每次短暫中斷就清空會讓分數永遠累積不起來；窗口本來就只累計在座時間，短暫中斷只需標記
+constexpr float kAbsentHistoryResetSec = 60.0f;
 constexpr int64_t kSyncRetryDelayMs = 10 * 60 * 1000;
 
 int64_t steadyNowMs() {
@@ -617,8 +620,9 @@ void AsyncPipelineEngine::signalProcessingWorkerLoop() {
                 m_absentSeconds = 0.0f;
                 eyeMetrics = m_extractor.processFrame(package.detection.landmarks, m_measuredFps);
             } else {
-                // 人臉未偵測到或離座：重置暫態計數器，幾何指標全部歸零，杜絕假疲勞數據
+                // 人臉未偵測到或離座：重置暫態計數器並標記中斷 (中斷前後不接成同一段閉眼或眼球移動)
                 m_extractor.resetTemporaryCounters();
+                m_gaze.markGap();
                 m_absentSeconds += deltaSec;
                 if (m_absentSeconds >= kAbsentHistoryResetSec) {
                     m_extractor.reset();

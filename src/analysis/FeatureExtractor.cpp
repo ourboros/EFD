@@ -63,7 +63,8 @@ EyeMetrics FeatureExtractor::processEar(float earLeft, float earRight, float fps
     float sampleMs = (fps > 0.0f) ? (1000.0f / fps) : 33.33f;
 
     // 更新時間窗口
-    m_samples.push_back({earAvg, isClosed, isBlinkClosed, sampleMs});
+    m_samples.push_back({earAvg, isClosed, isBlinkClosed, sampleMs, m_gapPending});
+    m_gapPending = false;
     m_windowTotalMs += sampleMs;
     if (isClosed) m_windowClosedMs += sampleMs;
     while (m_samples.size() > 1 && m_windowTotalMs - m_samples.front().durationMs >= m_windowMs) {
@@ -94,6 +95,8 @@ EyeMetrics FeatureExtractor::processEar(float earLeft, float earRight, float fps
     int windowLongClosures = 0;
     float segMs = 0.0f;
     for (const Sample& s : m_samples) {
+        // 人臉中斷前未結束的閉眼段落不完整 (不知道實際閉了多久)，捨棄不計
+        if (s.gapBefore) segMs = 0.0f;
         if (s.blinkClosed) {
             segMs += s.durationMs;
         } else {
@@ -194,11 +197,13 @@ void FeatureExtractor::reset() {
     m_currentClosedMs = 0.0f;
     m_totalBlinks = 0;
     m_totalBlinkDurationMs = 0.0f;
+    m_gapPending = false;
 }
 
 void FeatureExtractor::resetTemporaryCounters() {
     m_wasClosed = false;
     m_currentClosedMs = 0.0f;
+    if (!m_samples.empty()) m_gapPending = true;
 }
 
 } // namespace efd
